@@ -89,7 +89,7 @@
         '<div class="clock-main" data-ref="time">0:00.0</div>' +
         '<div class="clock-sub" data-ref="remain">-0:00</div>' +
         '</div>' +
-        '<button class="tbtn small" data-act="load">LOAD</button>' +
+        '<button class="tbtn small" data-act="load" data-midi="deck:' + id + ':loadsel">LOAD</button>' +
         '</header>' +
 
         '<div class="waves">' +
@@ -104,9 +104,9 @@
         '<div class="jog-mark" data-ref="jogMark"></div></div>' +
         '<div class="transport">' +
         '<div class="transport-row">' +
-        '<button class="play" data-act="play" title="Play / pause">▶</button>' +
-        '<button class="tbtn" data-act="cue" title="Set / return to cue">CUE</button>' +
-        '<button class="tbtn" data-act="sync" title="Beat-match to the other deck">SYNC</button>' +
+        '<button class="play" data-act="play" data-midi="deck:' + id + ':play" title="Play / pause">▶</button>' +
+        '<button class="tbtn" data-act="cue" data-midi="deck:' + id + ':cue" title="Set / return to cue">CUE</button>' +
+        '<button class="tbtn" data-act="sync" data-midi="deck:' + id + ':sync" title="Beat-match to the other deck">SYNC</button>' +
         '</div>' +
         '<div class="transport-row">' +
         '<button class="tbtn small" data-act="benddn" title="Pitch bend down">BEND −</button>' +
@@ -197,6 +197,7 @@
       this.createPitchFader(deck);
       this.createFx(deck);
       this.createPads(deck);
+      this.bindDeckMidi(deck);
       this.createWaves(deck);
       this.bindDeckEvents(deck);
     }
@@ -306,6 +307,57 @@
           if (v > 0.5) deck.triggerHotcue(i);
         };
       }
+    }
+
+    /* Transport, pad-shift and jog bindings for one deck. Buttons act on press
+       only, so a pad or button release never re-triggers the action. */
+    bindDeckMidi(deck) {
+      const p = 'deck:' + deck.id + ':';
+      const press = (fn) => (v) => {
+        if (v > 0.5) fn();
+      };
+      this.midiTargets[p + 'play'] = press(() => deck.toggle());
+      this.midiTargets[p + 'cue'] = press(() => this.cuePressed(deck));
+      this.midiTargets[p + 'sync'] = press(() => deck.syncTo(this.other(deck)));
+      this.midiTargets[p + 'pfl'] = press(() => this.togglePfl(deck));
+      this.midiTargets[p + 'loadsel'] = press(() => this.loadSelected(deck.id));
+      for (let i = 0; i < 8; i++) {
+        this.midiTargets[p + 'hotcueclear:' + i] = press(() => deck.clearHotcue(i));
+      }
+      // Jogs: bend the pitch while the deck plays, scrub the playhead while it is stopped.
+      this.midiTargets[p + 'jog'] = (step) => {
+        if (!deck.loaded) return;
+        if (deck.playing) deck.bend(step > 0 ? 1 : -1);
+        else deck.seekBeats(step * 0.05);
+      };
+    }
+
+    togglePfl(deck) {
+      deck.setCue(!deck.cueOn);
+      if (deck.ui.pfl) deck.ui.pfl.classList.toggle('on', !!deck.cueOn);
+    }
+
+    loadSelected(deckId) {
+      const list = this.library.visible();
+      const track = list.find((t) => t.id === this.library.selected);
+      if (!track) {
+        U.toast('Select a track in the library first', 'bad');
+        return;
+      }
+      this.library.load(track, deckId);
+      U.toast(track.name + ' → deck ' + deckId, 'ok');
+    }
+
+    browseLibrary(step) {
+      const list = this.library.visible();
+      if (!list.length) return;
+      let i = list.findIndex((t) => t.id === this.library.selected);
+      if (i < 0) i = 0;
+      const next = U.clamp(i + step, 0, list.length - 1);
+      this.library.selected = list[next].id;
+      this.library.render();
+      const row = document.querySelector('.track-row.sel');
+      if (row && row.scrollIntoView) row.scrollIntoView({ block: 'nearest' });
     }
 
     createWaves(deck) {
@@ -436,7 +488,7 @@
         '<div class="strip-head"><span>' + id + '</span><span class="dot"></span></div>' +
         '<div class="strip-body"><div style="flex:1" data-ref="fader-' + id + '"></div>' +
         '<canvas class="meter" data-ref="meter-' + id + '" width="18" height="120"></canvas></div>' +
-        '<div class="strip-foot"><button class="tbtn" data-act="pfl-' + id + '">PFL</button></div>' +
+        '<div class="strip-foot"><button class="tbtn" data-act="pfl-' + id + '" data-midi="deck:' + id + ':pfl">PFL</button></div>' +
         '</div>';
 
       mixer.innerHTML =
@@ -465,10 +517,8 @@
         deck.ui.meter = new DJ.Meter(mixer.querySelector('[data-ref="meter-' + id + '"]'), [deck.meterL, deck.meterR]);
 
         const pfl = mixer.querySelector('[data-act="pfl-' + id + '"]');
-        pfl.addEventListener('click', () => {
-          deck.setCue(!deck.cueOn);
-          pfl.classList.toggle('on', !!deck.cueOn);
-        });
+        deck.ui.pfl = pfl;
+        pfl.addEventListener('click', () => this.togglePfl(deck));
       });
 
       this.xfader = new DJ.Fader({
@@ -502,6 +552,10 @@
       });
       document.getElementById('master-fader').appendChild(this.masterFader.el);
       this.midiTargets['app:master'] = (v01) => this.masterFader.set(v01);
+      this.midiTargets['app:browse'] = (step) => this.browseLibrary(step);
+      this.midiTargets['app:load'] = () => this.loadSelected(this.activeDeck);
+      this.midiTargets['app:load:A'] = () => this.loadSelected('A');
+      this.midiTargets['app:load:B'] = () => this.loadSelected('B');
 
       this.masterMeter = new DJ.Meter(document.getElementById('master-meter'), [this.engine.masterL, this.engine.masterR]);
 
@@ -1087,7 +1141,7 @@
           '<li><b>Jog</b>: drag the wheel up or down to grab and scratch the waveform, exactly like holding a platter.</li>' +
           '<li><b>Loops</b> are beat-length and quantised to the grid. <b>IN</b>/<b>OUT</b> set a manual loop.</li>' +
           '<li><b>Recording</b> captures the master output (post-limiter) and saves a 16-bit WAV.</li>' +
-          '<li><b>MIDI</b>: open the MIDI panel, switch on LEARN, then click a knob, fader or pad and move a control on your device.</li>' +
+          '<li><b>MIDI</b>: a Numark Mixtrack Go maps itself as soon as it is plugged in. For any other controller, open the MIDI panel, switch on LEARN, then click a knob, fader, pad or transport button and move that control on your device.</li>' +
           '<li><b>Remix pads</b> take any audio file or a track dragged from the library. A click fires a pad, a second click stops it, ' +
           '<b>LOOP</b> keeps it running, <b>LAYER</b> lets pads stack (off = one pad at a time) and <b>STOP</b> clears them all.</li>' +
           '<li><b>FOLDER</b> scans a whole music folder, subfolders included, and adds every audio file to the library.</li>' +
@@ -1126,15 +1180,17 @@
           (midi.lastMessageAt ? ' · last ' + Math.round(performance.now() - midi.lastMessageAt) + ' ms ago' : '') + '</p>' +
           '<h3>Devices</h3><div class="midi-list">' + devices + '</div>' +
           '<h3>Mapping</h3>' +
-          '<p>Turn LEARN on, click any knob, fader or pad in the console, then move that control on your device. ' +
-          'Bindings are saved in this browser. LOAD PRESET maps a generic 8-pad controller (notes 36–51) plus CC 1/2 to filters, ' +
-          'CC 4/5 to channel faders, CC 7 to the crossfader and CC 8 to master.</p>' +
+          '<p>Turn LEARN on, click any knob, fader, pad or transport button in the console, then move that control ' +
+          'on your device. Bindings are saved in this browser and remember the MIDI channel, so the two decks of one ' +
+          'controller stay separate. A Numark Mixtrack Go is mapped automatically the moment it is plugged in.</p>' +
+          '<p>Current map: <b>' + midi.presetLabel() + '</b></p>' +
           '<div class="midi-actions">' +
           '<button class="chip' + (this.midiLearnMode ? ' on' : '') + '" id="midi-learn">' +
           (this.midiLearnMode ? 'LEARN ON' : 'LEARN OFF') + '</button>' +
           '<button class="chip' + (midi.feedback ? ' on' : '') + '" id="midi-feedback">LED ' +
           (midi.feedback ? 'ON' : 'OFF') + '</button>' +
-          '<button class="chip" id="midi-defaults">LOAD PRESET</button>' +
+          '<button class="chip" id="midi-preset-go">MIXTRACK GO</button>' +
+          '<button class="chip" id="midi-defaults">GENERIC 8-PAD</button>' +
           '<button class="chip" id="midi-clear">CLEAR</button>' +
           '</div>' +
           '<p id="learn-status">' +
@@ -1157,9 +1213,14 @@
         U.store.set('midiFeedback', midi.feedback);
         this.openMidi();
       });
+      on('midi-preset-go', () => {
+        midi.applyPreset('mixtrackgo');
+        U.toast('Mixtrack Go mapping loaded: ' + Object.keys(midi.map).length + ' controls', 'ok');
+        this.openMidi();
+      });
       on('midi-defaults', () => {
-        midi.applyDefaults();
-        U.toast('Preset loaded: 16 pads + 6 continuous controls', 'ok');
+        midi.applyPreset('generic');
+        U.toast('Generic preset loaded: 16 pads + 6 continuous controls', 'ok');
         this.openMidi();
       });
       on('midi-clear', () => {

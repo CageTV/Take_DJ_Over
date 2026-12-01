@@ -4,9 +4,15 @@
   const DJ = window.DJ;
   const U = DJ.util;
 
+  /* Every binding key carries the MIDI channel it arrived on: "ch5:note:20".
+     Controllers that spread one unit across channels (the Mixtrack Go sends deck A
+     on ch1, deck B on ch2, its pads on ch5/6 and the mixer on ch16) would otherwise
+     collide — deck A play and deck B play are both note 0. A key saved without a
+     channel still matches any channel, so maps from older versions keep working. */
+
   // Generic 8-pad controller layout (Akai/Novation/Launchpad style note numbers)
   // plus the four most useful continuous controls.
-  const PRESET = {
+  const GENERIC = {
     'note:36': 'deck:A:hotcue:0',
     'note:37': 'deck:A:hotcue:1',
     'note:38': 'deck:A:hotcue:2',
@@ -31,6 +37,55 @@
     'cc:8': 'app:master',
   };
 
+  // Numark Mixtrack Go. Note/CC numbers and channels come from the controller's
+  // Mixxx mapping: deck A's buttons/CCs on ch1, deck B's on ch2, deck A's pads on
+  // ch5, deck B's pads on ch6, the mixer on ch16. The Go's lower pad row is 20-23
+  // (hotcues) and its upper row is 28-31 (shift: clears that hotcue).
+  // CC 9 is the tempo fader's MSB — CC 0x29 is its LSB and is left unmapped.
+  const MIXTRACK_GO = {
+    // deck A — transport, pads, channel strip
+    'ch1:note:0': 'deck:A:play',
+    'ch1:note:1': 'deck:A:cue',
+    'ch1:note:2': 'deck:A:sync',
+    'ch1:note:27': 'deck:A:pfl',
+    'ch5:note:20': 'deck:A:hotcue:0',
+    'ch5:note:21': 'deck:A:hotcue:1',
+    'ch5:note:22': 'deck:A:hotcue:2',
+    'ch5:note:23': 'deck:A:hotcue:3',
+    'ch5:note:28': 'deck:A:hotcueclear:0',
+    'ch5:note:29': 'deck:A:hotcueclear:1',
+    'ch5:note:30': 'deck:A:hotcueclear:2',
+    'ch5:note:31': 'deck:A:hotcueclear:3',
+    'ch1:cc:22': 'deck:A:channel',
+    'ch1:cc:26': 'deck:A:filter',
+    'ch1:cc:9': 'deck:A:pitch',
+    'ch1:cc:6': 'deck:A:jog',
+    // deck B
+    'ch2:note:0': 'deck:B:play',
+    'ch2:note:1': 'deck:B:cue',
+    'ch2:note:2': 'deck:B:sync',
+    'ch2:note:27': 'deck:B:pfl',
+    'ch6:note:20': 'deck:B:hotcue:0',
+    'ch6:note:21': 'deck:B:hotcue:1',
+    'ch6:note:22': 'deck:B:hotcue:2',
+    'ch6:note:23': 'deck:B:hotcue:3',
+    'ch6:note:28': 'deck:B:hotcueclear:0',
+    'ch6:note:29': 'deck:B:hotcueclear:1',
+    'ch6:note:30': 'deck:B:hotcueclear:2',
+    'ch6:note:31': 'deck:B:hotcueclear:3',
+    'ch2:cc:22': 'deck:B:channel',
+    'ch2:cc:26': 'deck:B:filter',
+    'ch2:cc:9': 'deck:B:pitch',
+    'ch2:cc:6': 'deck:B:jog',
+    // mixer — channel 16
+    'ch16:cc:8': 'app:crossfader',
+    'ch16:cc:10': 'app:master',
+    'ch16:note:2': 'app:load:A',
+    'ch16:note:3': 'app:load:B',
+    'ch16:note:7': 'app:load',
+    'ch16:cc:0': 'app:browse',
+  };
+
   class MIDI {
     constructor(app) {
       this.app = app;
@@ -38,6 +93,7 @@
       this.inputs = [];
       this.outputs = [];
       this.map = U.store.get('midiMap', {}) || {};
+      this.preset = U.store.get('midiPreset', '') || '';
       this.feedback = !!U.store.get('midiFeedback', false);
       this.learnTarget = null;
       this.log = [];
@@ -79,7 +135,19 @@
         input.onmidimessage = (e) => this.handle(e, input);
       });
       this.status = this.inputs.length ? 'ready' : 'no-devices';
+      this.autoMap();
       if (this.app.onMidiChange) this.app.onMidiChange();
+    }
+
+    // Plug a known controller in and its full layout loads itself. An existing
+    // channel-aware map is the user's own work and is left alone.
+    autoMap() {
+      const device = this.inputs.find((i) => MIDI.PRESETS.mixtrackgo.match.test(i.name || ''));
+      if (!device) return;
+      const channelAware = Object.keys(this.map).some((k) => /^ch\d+:/.test(k));
+      if (channelAware) return;
+      this.applyPreset('mixtrackgo');
+      U.toast('Numark Mixtrack Go detected — full mapping loaded', 'ok');
     }
 
     statusText() {
@@ -98,6 +166,11 @@
       }
     }
 
+    presetLabel() {
+      const p = MIDI.PRESETS[this.preset];
+      return p ? p.label : 'none';
+    }
+
     /* ------------------------------------------------------------ messages */
 
     handle(e, input) {
@@ -105,27 +178,30 @@
       if (!data.length) return;
       const status = data[0];
       const type = status & 0xf0;
+      const channel = (status & 0x0f) + 1;
       const d1 = data[1] || 0;
       const d2 = data[2] || 0;
-      let key = null;
+      let base = null;
       let value = 0;
 
       if (type === 0x90 && d2 > 0) {
-        key = 'note:' + d1;
+        base = 'note:' + d1;
         value = 1;
       } else if (type === 0x80 || (type === 0x90 && d2 === 0)) {
-        key = 'note:' + d1;
+        base = 'note:' + d1;
         value = 0;
       } else if (type === 0xb0) {
-        key = 'cc:' + d1;
+        base = 'cc:' + d1;
         value = d2 / 127;
       } else {
         return;
       }
 
+      const key = 'ch' + channel + ':' + base;
+
       this.lastMessageAt = performance.now();
       this.messageCount++;
-      this.log.unshift((input.name || 'MIDI') + '  ' + key + '  ' + d2);
+      this.log.unshift((input.name || 'MIDI') + '  ch' + channel + '  ' + base + '  ' + d2);
       if (this.log.length > 80) this.log.pop();
 
       if (this.learnTarget) {
@@ -139,10 +215,23 @@
         return;
       }
 
-      const action = this.map[key];
+      const action = this.map[key] !== undefined ? this.map[key] : this.map[base];
       if (!action) return;
       const fire = this.app.midiTargets[action];
-      if (fire) fire(value);
+      if (!fire) return;
+
+      // Relative controls (jog wheels, encoders) report a direction, not a position.
+      const dir = MIDI.RELATIVE[action];
+      if (dir) {
+        fire((d2 === 127 ? 1 : -1) * dir, { relative: true });
+        return;
+      }
+      // Centred pots report 64 at the detent; keep that as the neutral position.
+      if (type === 0xb0 && MIDI.CENTERED[action]) {
+        fire((U.clamp((d2 - 64) / 63, -1, 1) + 1) / 2);
+        return;
+      }
+      fire(value);
     }
 
     /* -------------------------------------------------------------- learn */
@@ -169,21 +258,33 @@
       U.store.set('midiMap', this.map);
     }
 
-    applyDefaults() {
-      Object.assign(this.map, PRESET);
+    applyPreset(name) {
+      const preset = MIDI.PRESETS[name];
+      if (!preset) return false;
+      this.map = Object.assign({}, preset.map);
+      this.preset = name;
       U.store.set('midiMap', this.map);
+      U.store.set('midiPreset', name);
+      return true;
+    }
+
+    applyDefaults() {
+      return this.applyPreset('generic');
     }
 
     clearAll() {
       this.map = {};
+      this.preset = '';
       U.store.set('midiMap', this.map);
+      U.store.set('midiPreset', '');
     }
 
     /* ------------------------------------------------------- LED feedback */
 
-    sendNote(note, velocity) {
+    sendNote(note, velocity, channel) {
       if (!this.feedback || !this.outputs.length) return;
-      const msg = velocity > 0 ? [0x90, note, velocity] : [0x80, note, 0];
+      const ch = U.clamp((channel || 1) - 1, 0, 15);
+      const msg = velocity > 0 ? [0x90 + ch, note, velocity] : [0x80 + ch, note, 0];
       this.outputs.forEach((out) => {
         try {
           out.send(msg);
@@ -194,14 +295,47 @@
     feedbackFor(action) {
       if (!this.feedback || !this.outputs.length) return;
       Object.keys(this.map).forEach((key) => {
-        if (this.map[key] !== action || !key.startsWith('note:')) return;
-        const note = Number(key.slice(5));
-        this.sendNote(note, 127);
-        setTimeout(() => this.sendNote(note, 0), 90);
+        if (this.map[key] !== action) return;
+        const m = /^(?:ch(\d+):)?note:(\d+)$/.exec(key);
+        if (!m) return;
+        const channel = m[1] ? Number(m[1]) : 1;
+        const note = Number(m[2]);
+        this.sendNote(note, 127, channel);
+        setTimeout(() => this.sendNote(note, 0, channel), 90);
       });
     }
   }
 
-  MIDI.PRESET = PRESET;
+  // Preset registry: the panel offers these, and autoMap() picks one on plug-in.
+  MIDI.PRESETS = {
+    generic: {
+      label: 'Generic 8-pad controller',
+      match: /$^/,
+      map: GENERIC,
+    },
+    mixtrackgo: {
+      label: 'Numark Mixtrack Go',
+      match: /mixtrack\s*go/i,
+      map: MIXTRACK_GO,
+    },
+  };
+
+  // Actions whose CC value is a direction. The sign flips controls that report
+  // 127 for "turned left" (the Go's jogs).
+  MIDI.RELATIVE = {
+    'app:browse': 1,
+    'deck:A:jog': -1,
+    'deck:B:jog': -1,
+  };
+
+  // Actions whose knob/pot sits at 64 in the neutral position.
+  MIDI.CENTERED = {
+    'deck:A:pitch': true,
+    'deck:B:pitch': true,
+    'deck:A:filter': true,
+    'deck:B:filter': true,
+  };
+
+  MIDI.PRESET = GENERIC;
   DJ.MIDI = MIDI;
 })();

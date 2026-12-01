@@ -7,6 +7,8 @@ Take DJ Over - how to start it
 
 Use Chrome or Edge. Firefox cannot see MIDI controllers at all.
 A controller only appears once you click the MIDI button in the top bar and allow access.
+A Numark Mixtrack Go needs no setup: plug it in, allow MIDI once, and its pads, buttons,
+faders and knobs are already mapped. Any other controller can be bound by hand with LEARN.
 
 Video (mp4, mov, mkv, avi, wmv, flv, webm, mpg, ts, vob, 3gp)
 -------------------------------------------------------------

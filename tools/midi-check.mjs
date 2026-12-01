@@ -59,6 +59,11 @@ const app = {
     'deck:A:hotcue:0': (v) => fired.push(['hotcue0', v]),
     'app:crossfader': (v) => fired.push(['crossfader', v]),
     'app:master': (v) => fired.push(['master', v]),
+    'deck:A:play': (v) => { if (v > 0.5) fired.push(['A:play', v]); },
+    'deck:B:play': (v) => { if (v > 0.5) fired.push(['B:play', v]); },
+    'deck:A:pitch': (v) => fired.push(['A:pitch', v]),
+    'deck:A:jog': (v) => fired.push(['A:jog', v]),
+    'app:browse': (v) => fired.push(['browse', v]),
   },
   onMidiChange() {},
 };
@@ -94,7 +99,7 @@ midi.learn(fakeEl, 'app:master');
 check('learn arms a target', !!midi.learnTarget, midi.learnTarget && midi.learnTarget.action);
 const before = fired.length;
 midi.handle({ data: [0xb0, 11, 100] }, midi.inputs[0]);
-check('learn binds without firing', midi.map['cc:11'] === 'app:master' && fired.length === before, midi.map['cc:11']);
+check('learn binds without firing', midi.map['ch1:cc:11'] === 'app:master' && fired.length === before, midi.map['ch1:cc:11']);
 midi.handle({ data: [0xb0, 11, 20] }, midi.inputs[0]);
 const learned = fired[fired.length - 1];
 check('bound CC fires after learn', learned[0] === 'master' && Math.abs(learned[1] - 20 / 127) < 1e-9, JSON.stringify(learned));
@@ -103,8 +108,8 @@ check('bound CC fires after learn', learned[0] === 'master' && Math.abs(learned[
 check('mapping persisted', (store.get('neondeck:midiMap') || '').includes('cc:11'), store.get('neondeck:midiMap'));
 
 // unbind
-midi.unbind('cc:11');
-check('unbind removes the mapping', midi.map['cc:11'] === undefined);
+midi.unbind('ch1:cc:11');
+check('unbind removes the mapping', midi.map['ch1:cc:11'] === undefined);
 
 // LED feedback
 midi.feedback = true;
@@ -115,6 +120,76 @@ const on = sent.find((m) => m[0] === 0x90 && m[1] === 36 && m[2] === 127);
 const off = sent.find((m) => (m[0] === 0x80 || (m[0] === 0x90 && m[2] === 0)) && m[1] === 36);
 check('LED note-on sent to output', !!on, JSON.stringify(sent));
 check('LED note-off sent to output', !!off, JSON.stringify(sent));
+
+// Mixtrack Go: the same note on two MIDI channels must stay on two decks.
+fired.length = 0;
+midi.applyPreset('mixtrackgo');
+check('mixtrack go preset installed', Object.keys(midi.map).length === 38, Object.keys(midi.map).length + ' bindings');
+
+midi.handle({ data: [0x90, 0, 127] }, midi.inputs[0]);
+midi.handle({ data: [0x91, 0, 127] }, midi.inputs[0]);
+check('deck A play on channel 1', fired[0] && fired[0][0] === 'A:play' && fired[0][1] === 1, JSON.stringify(fired));
+check('deck B play on channel 2', fired[1] && fired[1][0] === 'B:play', JSON.stringify(fired));
+
+fired.length = 0;
+midi.handle({ data: [0x90, 0, 0] }, midi.inputs[0]);
+check('button release does not re-trigger', fired.length === 0, JSON.stringify(fired));
+
+fired.length = 0;
+midi.handle({ data: [0x94, 20, 127] }, midi.inputs[0]);
+check('pad 1 on channel 5 fires deck A hotcue 1', fired[0] && fired[0][0] === 'hotcue0' && fired[0][1] === 1, JSON.stringify(fired[0]));
+
+fired.length = 0;
+midi.handle({ data: [0xbf, 0, 127] }, midi.inputs[0]);
+midi.handle({ data: [0xbf, 0, 1] }, midi.inputs[0]);
+check('browse encoder steps forward then back', fired[0] && fired[0][1] === 1 && fired[1] && fired[1][1] === -1, JSON.stringify(fired));
+
+fired.length = 0;
+midi.handle({ data: [0xb0, 9, 64] }, midi.inputs[0]);
+midi.handle({ data: [0xb0, 9, 127] }, midi.inputs[0]);
+check('centred pitch fader is neutral at 64', fired[0] && Math.abs(fired[0][1] - 0.5) < 1e-9, JSON.stringify(fired[0]));
+check('pitch fader reaches the top of its range', fired[1] && Math.abs(fired[1][1] - 1) < 1e-9, JSON.stringify(fired[1]));
+
+fired.length = 0;
+midi.handle({ data: [0xb0, 6, 127] }, midi.inputs[0]);
+check('jog reports backwards for 127', fired[0] && fired[0][0] === 'A:jog' && fired[0][1] === -1, JSON.stringify(fired[0]));
+
+// plug in a Mixtrack Go: the layout must load itself
+const goStore = new Map();
+const goAccess = {
+  inputs: new Map([['go-1', dev('go-1', 'Numark Mixtrack Go')]]),
+  outputs: new Map(),
+  onstatechange: null,
+};
+const goCtx = vm.createContext({
+  window: {},
+  document: { getElementById: () => null },
+  navigator: { requestMIDIAccess: async () => goAccess },
+  localStorage: {
+    getItem: (k) => (goStore.has(k) ? goStore.get(k) : null),
+    setItem: (k, v) => goStore.set(k, v),
+  },
+  performance: { now: () => Date.now() },
+  setTimeout,
+  clearTimeout,
+  console,
+});
+vm.runInContext(src('js/util.js'), goCtx);
+vm.runInContext(src('js/midi.js'), goCtx);
+const autoMidi = new goCtx.window.DJ.MIDI({ midiTargets: {}, onMidiChange() {} });
+await autoMidi.ensureAccess();
+check(
+  'mixtrack go auto-maps on connect',
+  autoMidi.preset === 'mixtrackgo' && Object.keys(autoMidi.map).length === 38,
+  autoMidi.preset + ' / ' + Object.keys(autoMidi.map).length + ' bindings'
+);
+
+// an existing channel-aware map belongs to the user and is left alone
+autoMidi.clearAll();
+autoMidi.map['ch1:note:40'] = 'deck:A:hotcue:5';
+autoMidi.access = null;
+await autoMidi.ensureAccess();
+check('a hand-made map is not overwritten', autoMidi.map['ch1:note:40'] === 'deck:A:hotcue:5' && Object.keys(autoMidi.map).length === 1, JSON.stringify(autoMidi.map));
 
 // unsupported browser
 const ctx2 = vm.createContext({
