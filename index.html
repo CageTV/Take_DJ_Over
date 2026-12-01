@@ -55,18 +55,17 @@
       <button class="chip" id="btn-midi" title="Web MIDI controller support">MIDI<span id="midi-led" class="midi-led"></span></button>
       <button class="chip" id="btn-help" title="Keyboard shortcuts">KEYS</button>
       <button class="chip" id="btn-ui" title="Fit the console to this screen — FIT, or a fixed 100/90/80/75%">UI</button>
-      <span id="audio-state" class="audio-state">audio suspended</span>
-    </div>
 
-    <div class="master-block">
-      <div class="master-meta">
+      <span class="master-row">
         <span class="master-label">MASTER</span>
-        <span id="master-db" class="master-db">-∞</span>
-      </div>
-      <div class="master-stack">
         <div id="master-fader"></div>
-        <canvas id="master-meter" class="meter" width="18" height="86"></canvas>
-      </div>
+        <span id="master-db" class="master-db">-∞</span>
+      </span>
+      <span class="master-graph" title="Master output level, left and right">
+        <canvas id="master-meter" class="meter" width="250" height="26"></canvas>
+      </span>
+
+      <span id="audio-state" class="audio-state">audio suspended</span>
     </div>
   </header>
 

@@ -229,10 +229,13 @@
   }
 
   class Meter {
-    constructor(canvas, analysers) {
+    constructor(canvas, analysers, opts) {
       this.cv = canvas;
       this.g = canvas.getContext('2d');
       this.ans = analysers || [];
+      // Vertical by default (the deck strips). Horizontal draws each channel as
+      // its own band filling left to right, for a wide meter in the top bar.
+      this.horizontal = !!(opts && opts.horizontal);
       this.bufs = this.ans.map((a) => new Float32Array(a.fftSize));
       this.levels = this.ans.map(() => 0);
       this.holds = this.ans.map(() => 0);
@@ -265,6 +268,7 @@
       g.clearRect(0, 0, W, H);
       const n = this.ans.length;
       const colW = W / n;
+      const rowH = H / n;
       let maxPeak = 0;
 
       for (let c = 0; c < n; c++) {
@@ -283,14 +287,14 @@
         else this.holds[c] -= 0.004;
         if (peak > maxPeak) maxPeak = peak;
 
-        const segs = 22;
+        const segs = this.horizontal ? 34 : 22;
         const gap = Math.max(1, Math.round(this.dpr));
         const segH = (H - segs * gap) / segs;
+        const segW = (W - segs * gap) / segs;
         const lit = Math.round(this.levels[c] * segs);
         const holdSeg = Math.round(this.holds[c] * segs);
 
         for (let s = 0; s < segs; s++) {
-          const y = H - (s + 1) * (segH + gap);
           const frac = s / segs;
           let color = '#1b2430';
           if (s < lit) {
@@ -299,7 +303,12 @@
             color = frac > 0.9 ? '#7a2c25' : frac > 0.72 ? '#7a5f27' : '#1f6f56';
           }
           g.fillStyle = color;
-          g.fillRect(c * colW + gap * 0.5, y, Math.max(1, colW - gap), Math.max(1, segH));
+          if (this.horizontal) {
+            g.fillRect(s * (segW + gap), c * rowH + gap * 0.5, Math.max(1, segW), Math.max(1, rowH - gap));
+          } else {
+            const y = H - (s + 1) * (segH + gap);
+            g.fillRect(c * colW + gap * 0.5, y, Math.max(1, colW - gap), Math.max(1, segH));
+          }
         }
       }
       this.level = maxPeak;

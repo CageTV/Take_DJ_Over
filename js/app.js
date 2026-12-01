@@ -767,6 +767,7 @@
 
     buildTopbar() {
       this.masterFader = new DJ.Fader({
+        horizontal: true,
         min: 0,
         max: 1,
         value: 0.85,
@@ -794,7 +795,11 @@
         if (btn) btn.click();
       };
 
-      this.masterMeter = new DJ.Meter(document.getElementById('master-meter'), [this.engine.masterL, this.engine.masterR]);
+      this.masterMeter = new DJ.Meter(
+        document.getElementById('master-meter'),
+        [this.engine.masterL, this.engine.masterR],
+        { horizontal: true }
+      );
 
       document.getElementById('btn-record').addEventListener('click', () => this.toggleRecord());
       document.getElementById('btn-split').addEventListener('click', (e) => {

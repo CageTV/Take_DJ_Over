@@ -126,13 +126,14 @@ button { cursor: pointer; }
 }
 .audio-state.live { color: var(--ok); border-color: rgba(53, 211, 155, 0.4); border-style: solid; }
 
-.master-block { display: flex; align-items: center; gap: 10px; }
-.master-meta { display: flex; flex-direction: column; align-items: flex-end; gap: 2px; }
+/* Master level and its meter sit in the top bar beside the chips, horizontal so
+   the whole strip stays one line tall. */
+.master-row { display: flex; align-items: center; gap: 8px; margin-left: 16px; }
 .master-label { font-size: 9.5px; letter-spacing: 0.14em; color: var(--dim); font-weight: 700; }
-.master-db { font-family: var(--mono); font-size: 11px; color: var(--a); }
-.master-stack { display: flex; align-items: stretch; gap: 8px; height: 86px; }
-#master-fader { width: 26px; }
-#master-meter { height: 86px; width: 18px; }
+.master-db { font-family: var(--mono); font-size: 11px; color: var(--a); min-width: 42px; text-align: right; }
+#master-fader { width: 190px; }
+.master-graph { display: flex; align-items: center; margin-left: 6px; flex: 0 0 auto; }
+#master-meter { width: 250px; height: 26px; flex: 0 0 auto; }
 
 /* ----------------------------------------------------------------- stage */
 

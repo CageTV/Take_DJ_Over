@@ -153,11 +153,15 @@ midi.handle({ data: [0xbf, 0, 127] }, midi.inputs[0]);
 midi.handle({ data: [0xbf, 0, 1] }, midi.inputs[0]);
 check('browse encoder steps forward then back', fired[0] && fired[0][1] === 1 && fired[1] && fired[1][1] === -1, JSON.stringify(fired));
 
+// Numark's tempo faders count 0 at the top and 127 at the bottom, so the
+// binding flips them: the fader at the top must read +100 %, not -100 %.
 fired.length = 0;
 midi.handle({ data: [0xb0, 9, 64] }, midi.inputs[0]);
+midi.handle({ data: [0xb0, 9, 0] }, midi.inputs[0]);
 midi.handle({ data: [0xb0, 9, 127] }, midi.inputs[0]);
 check('centred pitch fader is neutral at 64', fired[0] && Math.abs(fired[0][1] - 0.5) < 1e-9, JSON.stringify(fired[0]));
-check('pitch fader reaches the top of its range', fired[1] && Math.abs(fired[1][1] - 1) < 1e-9, JSON.stringify(fired[1]));
+check('fader at the top of its travel is the fast end', fired[1] && Math.abs(fired[1][1] - 1) < 1e-9, JSON.stringify(fired[1]));
+check('fader at the bottom is the slow end', fired[2] && Math.abs(fired[2][1]) < 1e-9, JSON.stringify(fired[2]));
 
 // 14-bit tempo: CC 9 coarse + CC 41 fine is one control
 midi.hiRes = {};
@@ -167,22 +171,22 @@ check('the fine half alone does not jump the pitch', fired.length === 0, JSON.st
 
 midi.handle({ data: [0xb0, 9, 100] }, midi.inputs[0]);
 const coarseOnly = fired[fired.length - 1];
-check('a lone coarse fader move still moves the pitch', coarseOnly[0] === 'A:pitch' && Math.abs(coarseOnly[1] - 100 / 127) < 0.03, JSON.stringify(coarseOnly[1]));
+check('a lone coarse fader move still moves the pitch', coarseOnly[0] === 'A:pitch' && Math.abs(coarseOnly[1] - (1 - 100 / 127)) < 0.03, JSON.stringify(coarseOnly[1]));
 
 midi.handle({ data: [0xb0, 41, 127] }, midi.inputs[0]);
 const pair = fired[fired.length - 1];
-check('coarse + fine combine into a 14-bit value', Math.abs(pair[1] - (100 * 128 + 127) / 16383) < 1e-9, JSON.stringify(pair[1]));
+check('coarse + fine combine into a 14-bit value', Math.abs(pair[1] - (1 - (100 * 128 + 127) / 16383)) < 1e-9, JSON.stringify(pair[1]));
 
 const before14 = pair[1];
 midi.handle({ data: [0xb0, 41, 126] }, midi.inputs[0]);
 const fineStep = fired[fired.length - 1][1] - before14;
-check('one fine step is 16384ths, not 128ths', Math.abs(fineStep + 1 / 16383) < 1e-9 && Math.abs(fineStep) < 1 / 127 / 10, fineStep);
+check('one fine step is 16384ths, not 128ths', Math.abs(fineStep - 1 / 16383) < 1e-9 && Math.abs(fineStep) < 1 / 127 / 10, fineStep);
 
 fired.length = 0;
 midi.handle({ data: [0xb1, 9, 64] }, midi.inputs[0]);
 midi.handle({ data: [0xb1, 41, 0] }, midi.inputs[0]);
 const pairB = fired[fired.length - 1];
-check('deck B tempo fader is 14-bit too', pairB[0] === 'B:pitch' && Math.abs(pairB[1] - 8192 / 16383) < 1e-9, JSON.stringify(pairB));
+check('deck B tempo fader is 14-bit too', pairB[0] === 'B:pitch' && Math.abs(pairB[1] - (8191 / 16383)) < 1e-9, JSON.stringify(pairB));
 
 check('both tempo fader halves are bound', midi.map['ch1:cc:41'] === 'deck:A:pitch' && midi.map['ch2:cc:41'] === 'deck:B:pitch', midi.map['ch1:cc:41'] + ' / ' + midi.map['ch2:cc:41']);
 

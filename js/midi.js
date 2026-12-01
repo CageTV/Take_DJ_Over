@@ -305,6 +305,13 @@
       const fire = this.app.midiTargets[action];
       if (!fire) return;
 
+      // Numark's tempo faders report their travel upside down: 0 with the fader
+      // at the top, 127 at the bottom. Mixxx inverts them for exactly this reason
+      // ("pitch slides are inverted, to match with the screen, otherwise it is
+      // very confusing"). Flipping here keeps one direction everywhere: up on the
+      // board is up on screen and faster on the deck.
+      const send = MIDI.INVERT[action] ? (v) => fire(1 - v) : (v) => fire(v);
+
       // 14-bit controls arrive as two CCs: the coarse one (n) and a fine one 32
       // above it (n+32). The Go's tempo faders are CC 9 + CC 41, so pitch comes
       // in 16384 steps instead of 128 — small enough to nudge a mix by 0.01 %.
@@ -320,12 +327,12 @@
         // handling every other 7-bit knob gets; with both halves the pair is
         // already exact, and 8192 lands on the centre by itself.
         if (slot.fine == null) {
-          fire(MIDI.CENTERED[action]
+          send(MIDI.CENTERED[action]
             ? (U.clamp((slot.coarse - 64) / 63, -1, 1) + 1) / 2
             : slot.coarse / 127);
           return;
         }
-        fire((slot.coarse * 128 + slot.fine) / 16383);
+        send((slot.coarse * 128 + slot.fine) / 16383);
         return;
       }
 
@@ -338,10 +345,10 @@
       }
       // Centred pots report 64 at the detent; keep that as the neutral position.
       if (type === 0xb0 && MIDI.CENTERED[action]) {
-        fire((U.clamp((d2 - 64) / 63, -1, 1) + 1) / 2);
+        send((U.clamp((d2 - 64) / 63, -1, 1) + 1) / 2);
         return;
       }
-      fire(value);
+      send(value);
     }
 
     /* -------------------------------------------------------------- learn */
@@ -487,6 +494,12 @@
   };
 
   // Actions whose knob/pot sits at 64 in the neutral position.
+  // Actions whose control sits at 0 when it is at the top of its travel.
+  MIDI.INVERT = {
+    'deck:A:pitch': true,
+    'deck:B:pitch': true,
+  };
+
   MIDI.CENTERED = {
     'deck:A:pitch': true,
     'deck:B:pitch': true,
