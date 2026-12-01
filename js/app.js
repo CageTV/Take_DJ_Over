@@ -11,6 +11,17 @@
   const PAD_MODE_LABEL = { hotcue: 'HOT CUES', loop: 'LOOPS', fx: 'FX', sampler: 'SAMPLER' };
   const PAD_LOOPS = [1, 2, 4, 8];
   const PAD_FX = ['DELAY', 'REVERB', 'FLANGER', 'PHASER'];
+  // The Go's FADE FX button arms these: the deck the crossfader is leaving takes
+  // the effect, deeper the further the fader has gone from it.
+  // depth keeps each one inside the headroom of the track it is washing: a
+  // delay at full feedback stacks its own repeats and would drive the master
+  // limiter three times over, so it tops out lower than the others.
+  const FADE_FX = [
+    { label: 'ECHO', type: 'DELAY', division: 0.5, depth: 0.6 },
+    { label: 'REVERB', type: 'REVERB', division: 0.5, depth: 0.8 },
+    { label: 'FLANGER', type: 'FLANGER', division: 0.5, depth: 0.85 },
+    { label: 'CRUSH', type: 'CRUSH', division: 0.5, depth: 0.85 },
+  ];
 
   class App {
     constructor() {
@@ -29,6 +40,10 @@
       this._splitManual = false;
       this._devTimer = 0;
       this.filterLowMode = false;
+      this.fadeFxOn = false;
+      this.fadeFxType = 'ECHO';
+      this._fadeDeck = null;
+      this._xfPrev = 0.5;
     }
 
     /* ------------------------------------------------------------- boot */
@@ -255,12 +270,7 @@
           e.stopPropagation();
           this.eqKill(deck, band);
         });
-        knob.el.addEventListener('dblclick', () => {
-          deck.eqKilled = deck.eqKilled || { high: false, mid: false, low: false };
-          deck.eqKilled[band] = false;
-          knob.el.querySelector('.knob').classList.remove('kill');
-          knob.set(0.5);
-        });
+        knob.el.addEventListener('dblclick', () => this.resetEQBand(deck, band));
       });
       // The Go has one knob per deck and it is the FILTER until SHIFT + LOAD 1
       // switches both decks to Low EQ, so the physical knob goes where it points.
@@ -517,14 +527,17 @@
       ['A', 'B'].forEach((id) => {
         const deck = this.decks[id];
         if (!deck || !deck.ui) return;
-        // Whatever the knob is no longer on goes back to neutral, so a filter
-        // sweep cannot be left applied where the hardware can no longer undo it.
+        // Whatever the knob is no longer on goes back to neutral, so neither a
+        // filter sweep nor a bass cut can be left applied where the hardware can
+        // no longer undo it. Leaving LOW EQ hands the knob back to the filter, so
+        // the bass returns to 0 dB and any kill on it is released on the same press.
         if (on) deck.ui.filter.set(0);
+        else this.resetEQBand(deck, 'low');
       });
       U.toast(
         on
           ? 'Filter/Low knob → LOW EQ: turn left to kill the bass, right to lift it'
-          : 'Filter/Low knob → FILTER: turn left to sweep the top off, right for the opposite',
+          : 'Filter/Low knob → FILTER: bass back to 0 dB, turn left to sweep the top off',
         'ok'
       );
     }
@@ -534,6 +547,17 @@
       if (!deck.ui) return;
       if (this.filterLowMode) deck.ui.low.set(v01);
       else deck.ui.filter.set(v01);
+    }
+
+    // Back to the detent: 0 dB and no kill. Used by a double-click, and by the
+    // knob mode switch, which must not strand a bass cut the hardware cannot undo.
+    resetEQBand(deck, band) {
+      const knob = deck.ui && deck.ui[band];
+      if (!knob) return;
+      deck.eqKilled = deck.eqKilled || { high: false, mid: false, low: false };
+      deck.eqKilled[band] = false;
+      knob.el.querySelector('.knob').classList.remove('kill');
+      knob.set(0.5);
     }
 
     eqKill(deck, band) {
@@ -830,6 +854,11 @@
         '<select data-ref="curve"><option value="smooth">SMOOTH</option><option value="linear">LINEAR</option><option value="sharp">SHARP</option></select>' +
         '<button class="chip" data-act="knobmode" title="What each deck FILTER/LOW knob does — SHIFT + LOAD 1 on the controller flips it too">KNOB FILTER</button>' +
         '<button class="chip" data-act="automix">AUTO MIX</button></div>' +
+        '<div class="xf-curve"><span>FADE FX</span>' +
+        '<button class="chip" data-act="fadefx" title="The deck the crossfader leaves takes this effect - the Go FADE FX button does the same">FADE FX</button>' +
+        '<select data-ref="fadefxtype">' +
+        FADE_FX.map((f) => '<option value="' + f.label + '">' + f.label + '</option>').join('') +
+        '</select></div>' +
         '</div>';
 
       ['A', 'B'].forEach((id) => {
@@ -872,6 +901,15 @@
       mixer.querySelector('[data-act="automix"]').addEventListener('click', () => this.autoMix());
       this.knobModeChip = mixer.querySelector('[data-act="knobmode"]');
       this.knobModeChip.addEventListener('click', () => this.toggleFilterLowMode());
+      this.fadeFxChip = mixer.querySelector('[data-act="fadefx"]');
+      this.fadeFxChip.addEventListener('click', () => this.toggleFadeFx());
+      this.fadeFxSelect = mixer.querySelector('[data-ref="fadefxtype"]');
+      this.fadeFxSelect.addEventListener('change', () => {
+        this.fadeFxType = this.fadeFxSelect.value;
+        this.syncFadeFx();
+        if (this.fadeFxOn) U.toast('FADE FX: ' + this.fadeFxType, 'ok');
+      });
+      this.syncFadeFx();
     }
 
     buildTopbar() {
@@ -901,12 +939,10 @@
         if (v <= 0.5) return;
         this.toggleFilterLowMode();
       };
-      // FADE FX on the mixer toggles the active deck's effect unit.
+      // FADE FX on the mixer arms the crossfader effect, as the name says.
       this.midiTargets['app:fadefx'] = (v) => {
         if (v <= 0.5) return;
-        const deck = this.decks[this.activeDeck];
-        const btn = deck && deck.view.el.querySelector('[data-act="fxon"]');
-        if (btn) btn.click();
+        this.toggleFadeFx();
       };
 
       this.masterMeter = new DJ.Meter(
@@ -1262,6 +1298,56 @@
       }
       if (this.decks.A) this.decks.A.setCrossfaderGain(ga);
       if (this.decks.B) this.decks.B.setCrossfaderGain(gb);
+      this.applyFadeFx(x, ga, gb);
+    }
+
+    /* ------------------------------------------------------------- fade fx */
+
+    fadeFxSpec() {
+      return FADE_FX.find((f) => f.label === this.fadeFxType) || FADE_FX[0];
+    }
+
+    // Whichever way the crossfader travels, the deck it is leaving is the one
+    // that takes the effect, and the depth is how far it has gone from that deck:
+    // nothing at the deck's own end, the whole effect at the other deck. A deck
+    // that is not playing has nothing to drain, so it is left dry instead of
+    // washed. It all lets go the moment the fader heads back to that deck.
+    applyFadeFx(x, ga, gb) {
+      if (x > this._xfPrev + 0.0005) this._fadeDeck = 'A';
+      else if (x < this._xfPrev - 0.0005) this._fadeDeck = 'B';
+      this._xfPrev = x;
+      const spec = this.fadeFxSpec();
+      ['A', 'B'].forEach((id) => {
+        const deck = this.decks[id];
+        if (!deck) return;
+        const leaving = this.fadeFxOn && id === this._fadeDeck && deck.playing;
+        deck.setFadeFx(leaving ? (1 - (id === 'A' ? ga : gb)) * (spec.depth || 1) : 0, spec);
+      });
+    }
+
+    toggleFadeFx(force) {
+      const on = force == null ? !this.fadeFxOn : !!force;
+      this.fadeFxOn = on;
+      this.syncFadeFx();
+      if (!on) {
+        ['A', 'B'].forEach((id) => this.decks[id] && this.decks[id].setFadeFx(0));
+      }
+      U.toast(
+        on
+          ? 'FADE FX on: ' + this.fadeFxType + ' comes in on the deck the crossfader leaves'
+          : 'FADE FX off: the crossfader is a plain fader again',
+        'ok'
+      );
+    }
+
+    syncFadeFx() {
+      const chip = this.fadeFxChip;
+      if (chip) {
+        chip.textContent = this.fadeFxOn ? 'FADE FX ON' : 'FADE FX';
+        chip.classList.toggle('on', this.fadeFxOn);
+      }
+      const sel = this.fadeFxSelect;
+      if (sel && sel.value !== this.fadeFxType) sel.value = this.fadeFxType;
     }
 
     animateCrossfade(from, to, seconds) {
@@ -1517,6 +1603,9 @@
     }
 
     onDeckState(deck) {
+      // Nothing is feeding the crossfader effect once a deck stops, so it lets go
+      // rather than ringing the delay on over silence.
+      if (!deck.playing && deck.setFadeFx) deck.setFadeFx(0);
       const pfl = document.querySelector('[data-act="pfl-' + deck.id + '"]');
       if (pfl) pfl.classList.toggle('on', !!deck.cueOn);
       const view = deck.view;
@@ -1770,7 +1859,10 @@
           '<li><b>EQ</b>: LOW, MID and HIGH on every deck, from a hard kill at the far left to +12 dB at the far right, ' +
           '0 dB at 12 o\'clock. Double-click a band to reset it, right-click to kill it and again to bring it back. ' +
           'The controller has one Filter/Low knob per deck: <b>SHIFT + LOAD 1</b>, or the KNOB chip by the crossfader, switches it ' +
-          'between the filter and the bass.</li>' +
+          'between the filter and the bass; the band the knob leaves goes back to neutral.</li>' +
+          '<li><b>Fade FX</b>: the Go FADE FX button, or the FADE FX chip by the crossfader, turns the fader into an effect. ' +
+          'The deck the crossfader is leaving takes it, deeper the further the fader goes, and it lets go as that deck comes back. ' +
+          'ECHO, REVERB, FLANGER or CRUSH, picked in the box beside the chip.</li>' +
           '<li><b>Recording</b> captures the master output (post-limiter) and saves a 16-bit WAV.</li>' +
           '<li><b>MIDI</b>: a Numark Mixtrack Go maps itself as soon as it is plugged in. For any other controller, open the MIDI panel, switch on LEARN, then click a knob, fader, pad or transport button and move that control on your device.</li>' +
           '<li><b>Pad pages</b>: the four pads on the controller follow a page you pick with its <b>MODE</b> button — ' +

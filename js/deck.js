@@ -84,6 +84,12 @@
       this.filterHP.Q.value = 0.7;
 
       this.fx = new DJ.FXUnit(ctx);
+      // Crossfader FX, on its own unit and silent until the crossfader asks for
+      // it: the deck a fader is leaving can drain through an effect without
+      // disturbing that deck's own FX or the cue tap, which is taken earlier.
+      this.fadeFx = new DJ.FXUnit(ctx);
+      this.fadeFx.setType('DELAY');
+      this.fadeFx.setAmount(0);
 
       this.chGain = ctx.createGain();
       this.chGain.gain.value = 0.8;
@@ -205,7 +211,8 @@
       // setCue()/_applyAssign() decide.
       this.assignGain = ctx.createGain();
       this.assignGain.gain.value = 1;
-      this.xfGain.connect(this.assignGain);
+      this.xfGain.connect(this.fadeFx.input);
+      this.fadeFx.output.connect(this.assignGain);
       this.assignGain.connect(this.engine.masterIn);
       // PFL/cue is tapped before the channel fader, like a real mixer: a deck that
       // is faded out still plays in the headphones, which is the whole point of
@@ -240,6 +247,7 @@
       this.segTime = this.engine.ctx.currentTime;
       this._loadState();
       this.fx.setBpm(this.bpm || 120);
+      this.fadeFx.setBpm(this.bpm || 120);
       this.app.onDeckLoaded(this);
     }
 
@@ -488,6 +496,7 @@
       this.bpm = bpm;
       if (this.track) this.track.bpm = bpm;
       this.fx.setBpm(bpm);
+      if (this.fadeFx) this.fadeFx.setBpm(bpm);
       if (this.loop.active && this.loop.beats) {
         const len = this.loop.beats * this.beatLen;
         this.loop.end = Math.min(this.duration, this.loop.start + len);
@@ -685,6 +694,21 @@
 
     setCrossfaderGain(g) {
       this.xfGain.gain.setTargetAtTime(U.clamp(g, 0, 1), this.engine.ctx.currentTime, 0.01);
+    }
+
+    // Fade FX: 0 leaves the deck alone, 1 is the effect at full strength. The
+    // unit sits after the crossfader, so an effect can never lift a deck the
+    // fader has taken out of the room back into it.
+    setFadeFx(amount, spec) {
+      if (!this.fadeFx) return;
+      if (spec) {
+        if (spec.type && this.fadeFx.type !== spec.type) this.fadeFx.setType(spec.type);
+        if (spec.division && this.fadeFx.division !== spec.division) this.fadeFx.setDivision(spec.division);
+      }
+      const amt = U.clamp(amount || 0, 0, 1);
+      if (this.fadeFxAmount === amt) return;
+      this.fadeFxAmount = amt;
+      this.fadeFx.setAmount(amt);
     }
 
     setCue(on) {
@@ -887,6 +911,7 @@
         };
       }
       if (this.bpm) this.fx.setBpm(this.bpm);
+      if (this.bpm && this.fadeFx) this.fadeFx.setBpm(this.bpm);
     }
   }
 

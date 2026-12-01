@@ -70,6 +70,7 @@ const app = {
     'app:cuelevel': (v) => fired.push(['cuelevel', v]),
     'app:vinyl': (v) => { if (v > 0.5) fired.push(['vinyl', v]); },
     'app:filterlow': (v) => { if (v > 0.5) fired.push(['filterlow', v]); },
+    'app:fadefx': (v) => { if (v > 0.5) fired.push(['fadefx', v]); },
     'deck:A:jogtouch': (v) => fired.push(['A:jogtouch', v]),
     'deck:A:pitchreset': (v) => { if (v > 0.5) fired.push(['A:pitchreset', v]); },
     'deck:B:pitchreset': (v) => { if (v > 0.5) fired.push(['B:pitchreset', v]); },
@@ -251,6 +252,13 @@ check('MODE button sits on the pad channel', midi.map['ch5:note:0'] === 'deck:A:
 check('play+shift restarts from the cue', midi.map['ch1:note:4'] === 'deck:A:restart' && midi.map['ch2:note:4'] === 'deck:B:restart');
 check('cue+shift goes back to the cue', midi.map['ch1:note:5'] === 'deck:A:cuego');
 check('fade fx is bound', midi.map['ch16:note:70'] === 'app:fadefx', midi.map['ch16:note:70']);
+fired.length = 0;
+midi.handle({ data: [0x9f, 70, 127] }, midi.inputs[0]);
+check('fade fx button arms the crossfader effect once', fired.length === 1 && fired[0][0] === 'fadefx', JSON.stringify(fired));
+fired.length = 0;
+midi.handle({ data: [0x9f, 70, 0] }, midi.inputs[0]);
+check('fade fx release does not arm it again', fired.length === 0, JSON.stringify(fired));
+fired.length = 0;
 check('shift pad row clears the same hot cue', midi.map['ch5:note:28'] === 'deck:A:hotcueclear:0' && midi.map['ch6:note:31'] === 'deck:B:hotcueclear:3');
 
 // plug in a Mixtrack Go: the layout must load itself
