@@ -41,18 +41,28 @@
   // Mixxx mapping: deck A's buttons/CCs on ch1, deck B's on ch2, deck A's pads on
   // ch5, deck B's pads on ch6, the mixer on ch16. The Go's lower pad row is 20-23
   // (hotcues) and its upper row is 28-31 (shift: clears that hotcue).
-  // CC 9 is the tempo fader's MSB — CC 0x29 is its LSB and is left unmapped.
-  // The MODE button sits on the pad channel (ch5/ch6, note 0), not on the deck
-  // channel, and PLAY+CUE each have a second, shifted note (4 and 5).
+  // CC 9 is the tempo fader's coarse half and CC 41 its fine half: MIDI.HIRES
+  // welds the two into one 14-bit value, so pitch moves in 16384 steps instead of
+  // 128. The MODE button sits on the pad channel (ch5/ch6, note 0), not on the
+  // deck channel, and PLAY+CUE each have a second, shifted note (4 and 5).
+  // Notes 70 and 72 are the ACAPELLA and INSTRUMENTAL buttons; note 80 is the
+  // jog wheel's touch sensor (press, then release).
   const MIXTRACK_GO = {
     // deck A — transport, pads, channel strip
     'ch1:note:0': 'deck:A:play',
     'ch1:note:1': 'deck:A:cue',
     'ch1:note:2': 'deck:A:sync',
     'ch1:note:27': 'deck:A:pfl',
+    'ch1:note:70': 'deck:A:acapella',
+    'ch1:note:72': 'deck:A:instrumental',
+    'ch1:note:80': 'deck:A:jogtouch',
     'ch5:note:0': 'deck:A:padmode',
     'ch1:note:4': 'deck:A:restart',
     'ch1:note:5': 'deck:A:cuego',
+    // SHIFT + SYNC. The board's shift notes run 4, 5 for PLAY and CUE, so 6 is
+    // where SYNC's shift lands; VirtualDJ maps that combination to pitch_reset.
+    // If the unit never sends it, the binding is simply never used.
+    'ch1:note:6': 'deck:A:pitchreset',
     'ch5:note:20': 'deck:A:hotcue:0',
     'ch5:note:21': 'deck:A:hotcue:1',
     'ch5:note:22': 'deck:A:hotcue:2',
@@ -64,15 +74,20 @@
     'ch1:cc:22': 'deck:A:channel',
     'ch1:cc:26': 'deck:A:filter',
     'ch1:cc:9': 'deck:A:pitch',
+    'ch1:cc:41': 'deck:A:pitch',
     'ch1:cc:6': 'deck:A:jog',
     // deck B
     'ch2:note:0': 'deck:B:play',
     'ch2:note:1': 'deck:B:cue',
     'ch2:note:2': 'deck:B:sync',
     'ch2:note:27': 'deck:B:pfl',
+    'ch2:note:70': 'deck:B:acapella',
+    'ch2:note:72': 'deck:B:instrumental',
+    'ch2:note:80': 'deck:B:jogtouch',
     'ch6:note:0': 'deck:B:padmode',
     'ch2:note:4': 'deck:B:restart',
     'ch2:note:5': 'deck:B:cuego',
+    'ch2:note:6': 'deck:B:pitchreset',
     'ch6:note:20': 'deck:B:hotcue:0',
     'ch6:note:21': 'deck:B:hotcue:1',
     'ch6:note:22': 'deck:B:hotcue:2',
@@ -84,6 +99,7 @@
     'ch2:cc:22': 'deck:B:channel',
     'ch2:cc:26': 'deck:B:filter',
     'ch2:cc:9': 'deck:B:pitch',
+    'ch2:cc:41': 'deck:B:pitch',
     'ch2:cc:6': 'deck:B:jog',
     // mixer — channel 16
     'ch16:cc:8': 'app:crossfader',
@@ -92,7 +108,12 @@
     'ch16:note:3': 'app:load:B',
     'ch16:note:7': 'app:load',
     'ch16:cc:0': 'app:browse',
+    'ch16:cc:12': 'app:cuelevel',
     'ch16:note:70': 'app:fadefx',
+    // SHIFT + LOAD B: vinyl/scratch mode on both decks (the Go's own manual).
+    // SHIFT + LOAD A (note 72) is the Filter/EQ-Low switch, which has nothing to
+    // do here: this console has a FILTER knob and a LOW knob on every deck.
+    'ch16:note:73': 'app:vinyl',
   };
 
   class MIDI {
@@ -108,6 +129,7 @@
       this.dirty = !!U.store.get('midiDirty', false);
       this.traceOn = U.store.get('midiTrace', true);
       this.traceSeen = new Map();
+      this.hiRes = {};
       this.traceCount = 0;
       this.log = [];
       this.available = !!navigator.requestMIDIAccess;
@@ -283,6 +305,30 @@
       const fire = this.app.midiTargets[action];
       if (!fire) return;
 
+      // 14-bit controls arrive as two CCs: the coarse one (n) and a fine one 32
+      // above it (n+32). The Go's tempo faders are CC 9 + CC 41, so pitch comes
+      // in 16384 steps instead of 128 — small enough to nudge a mix by 0.01 %.
+      // Both halves are kept per action; a fine half that arrives first waits for
+      // its coarse half, and a controller that only sends CC 9 still works at
+      // 7-bit resolution exactly as before.
+      const hires = type === 0xb0 ? MIDI.HIRES[action] : null;
+      if (hires && (d1 === hires.coarse || d1 === hires.fine)) {
+        const slot = (this.hiRes[action] = this.hiRes[action] || { coarse: null, fine: null });
+        slot[d1 === hires.coarse ? 'coarse' : 'fine'] = d2;
+        if (slot.coarse == null) return;
+        // With no fine half this is a plain 7-bit control, so it keeps the detent
+        // handling every other 7-bit knob gets; with both halves the pair is
+        // already exact, and 8192 lands on the centre by itself.
+        if (slot.fine == null) {
+          fire(MIDI.CENTERED[action]
+            ? (U.clamp((slot.coarse - 64) / 63, -1, 1) + 1) / 2
+            : slot.coarse / 127);
+          return;
+        }
+        fire((slot.coarse * 128 + slot.fine) / 16383);
+        return;
+      }
+
       // Relative controls (jog wheels, encoders) report a step, not a position.
       const dir = MIDI.RELATIVE[action];
       if (dir) {
@@ -336,6 +382,7 @@
       this.map = Object.assign({}, preset.map);
       this.preset = name;
       this.dirty = false;
+      this.hiRes = {};
       U.store.set('midiMap', this.map);
       U.store.set('midiPreset', name);
       U.store.set('midiDirty', false);
@@ -349,6 +396,7 @@
     clearAll() {
       this.map = {};
       this.preset = '';
+      this.hiRes = {};
       this.dirty = false;
       U.store.set('midiMap', this.map);
       U.store.set('midiPreset', '');
@@ -429,6 +477,14 @@
     if (v > 64) return v - 128;
     return v;
   }
+
+  // Actions that arrive as a 14-bit pair: a coarse CC n plus a fine CC n+32.
+  // The Mixtrack Go's tempo faders send CC 9 (coarse) and CC 41 (fine) on each
+  // deck channel, and both map to the same action so handle() can weld them.
+  MIDI.HIRES = {
+    'deck:A:pitch': { coarse: 9, fine: 41 },
+    'deck:B:pitch': { coarse: 9, fine: 41 },
+  };
 
   // Actions whose knob/pot sits at 64 in the neutral position.
   MIDI.CENTERED = {

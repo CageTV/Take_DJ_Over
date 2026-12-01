@@ -4,6 +4,14 @@
   const DJ = window.DJ;
   const U = DJ.util;
 
+  // The four hardware pads walk through these pages with the Go's MODE button,
+  // the same walk VirtualDJ's manual describes. Its fifth page, Stems, has no
+  // equivalent here beyond the ACAPELLA / INSTRUMENTAL buttons.
+  const PAD_MODES = ['hotcue', 'loop', 'fx', 'sampler'];
+  const PAD_MODE_LABEL = { hotcue: 'HOT CUES', loop: 'LOOPS', fx: 'FX', sampler: 'SAMPLER' };
+  const PAD_LOOPS = [1, 2, 4, 8];
+  const PAD_FX = ['DELAY', 'REVERB', 'FLANGER', 'PHASER'];
+
   class App {
     constructor() {
       this.engine = new DJ.AudioEngine();
@@ -64,6 +72,7 @@
       });
       this.setActiveDeck('A');
       this.updateAudioState();
+      this.reportAudioOutputs();
       setInterval(() => this.updateAudioState(), 1500);
       this.startFrameLoop();
       // Held back until the intro has cleared, or nobody reads it.
@@ -140,6 +149,9 @@
         '<span class="lbl" style="margin-left:6px">QUANT</span>' +
         '<button class="on" data-act="quant">ON</button>' +
         '<span class="grow"></span>' +
+        '<button data-act="padmode" title="What the four pads on the controller do — tap MODE on the board to change it, double-tap for hot cues 5-8">PADS</button>' +
+        '<button data-act="acap" data-midi="deck:' + id + ':acapella" title="ACAPELLA — keep the centre channel (lead vocal), drop what is panned away from it">ACAP</button>' +
+        '<button data-act="inst" data-midi="deck:' + id + ':instrumental" title="INSTRUMENTAL — cancel the centre channel, keep what is panned away from it">INST</button>' +
         '<button data-act="eject">EJECT</button>' +
         '</div>' +
         '</div>' +
@@ -319,34 +331,136 @@
       this.midiTargets[p + 'play'] = press(() => deck.toggle());
       this.midiTargets[p + 'cue'] = press(() => this.cuePressed(deck));
       this.midiTargets[p + 'sync'] = press(() => deck.syncTo(this.other(deck)));
-      this.midiTargets[p + 'padmode'] = press(() => this.toggleMidiPadBank(deck));
+      // MODE reports a press only (no release), so a hold cannot be told apart
+      // from a tap; a quick double tap flips to hot cues 5-8 instead.
+      this.midiTargets[p + 'padmode'] = (v) => {
+        if (v > 0.5) this.pressPadMode(deck);
+      };
+      // The pads re-bind with the page they are showing.
+      for (let i = 0; i < 4; i++) {
+        this.midiTargets[p + 'looppad:' + i] = press(() => deck.loopBeats(PAD_LOOPS[i]));
+        this.midiTargets[p + 'fxpad:' + i] = press(() => this.togglePadFx(deck, PAD_FX[i]));
+        this.midiTargets[p + 'samplepad:' + i] = press(() => this.sampler && this.sampler.togglePad(i));
+        this.midiTargets[p + 'samplestop:' + i] = press(() => this.sampler && this.sampler.stopPad(i, 0.04));
+      }
+      this.midiTargets[p + 'loopexit'] = press(() => deck.exitLoop());
+      this.midiTargets[p + 'fxoff'] = press(() => this.setDeckFx(deck, 'NONE'));
+      deck.padMode = deck.padMode || 'hotcue';
+      deck.midiPadBank = deck.midiPadBank || 0;
+      this.syncPadModeChip(deck);
       this.midiTargets[p + 'restart'] = press(() => this.restartFromCue(deck));
-      this.midiTargets[p + 'cuego'] = press(() => { if (deck.loaded) deck.seek(deck.cuePoint); });
+      this.midiTargets[p + 'pitchreset'] = press(() => deck.resetPitch());
+      // SHIFT + CUE: back to the very start of the track, not to the cue point.
+      this.midiTargets[p + 'cuego'] = press(() => { if (deck.loaded) deck.seek(0); });
       this.midiTargets[p + 'pfl'] = press(() => this.togglePfl(deck));
+      // The Go's ACAPELLA and INSTRUMENTAL buttons: isolate or cancel the vocal.
+      this.midiTargets[p + 'acapella'] = press(() => deck.toggleStem('acapella'));
+      this.midiTargets[p + 'instrumental'] = press(() => deck.toggleStem('instrumental'));
       this.midiTargets[p + 'loadsel'] = press(() => this.loadSelected(deck.id));
       for (let i = 0; i < 8; i++) {
         this.midiTargets[p + 'hotcueclear:' + i] = press(() => deck.clearHotcue(i));
       }
-      // Jogs: bend the pitch while the deck plays, scrub the playhead while it is stopped.
+      // Jog touch sensor: press grabs the platter, release lets it go. With
+      // vinyl mode off the platter is not grabbable, as on the hardware.
+      this.midiTargets[p + 'jogtouch'] = (v) => (v > 0.5 ? this.grabPlatter(deck) : this.releasePlatter(deck));
+      // Jog wheel: while the platter is held it scratches, otherwise it bends the
+      // tempo on a playing deck and steps the playhead on a stopped one. Vinyl
+      // mode off makes it bend only, so it can never knock a mix off its grid.
       this.midiTargets[p + 'jog'] = (step) => {
         if (!deck.loaded) return;
-        if (deck.playing) deck.bend(step > 0 ? 1 : -1);
-        else deck.seekBeats(step * 0.05);
+        if (deck.vinylMode && deck.scratching) {
+          deck.scratchBy(step * 0.02);
+          return;
+        }
+        if (deck.vinylMode && !deck.playing) {
+          deck.seekBeats(step * 0.05);
+          return;
+        }
+        deck.bend(step > 0 ? 1 : -1);
       };
     }
 
-    // The Go has four pads and a MODE button: MODE flips them between hot cues
-    // 1-4 and 5-8, which is the job its pad-mode button exists for.
-    toggleMidiPadBank(deck) {
-      const bank = deck.midiPadBank ? 0 : 1;
-      deck.midiPadBank = bank;
+    /* ----------------------------------------------------------- pad pages */
+
+    pressPadMode(deck) {
+      const now = performance.now();
+      if (deck._modeAt && now - deck._modeAt < 420) {
+        deck._modeAt = 0;
+        this.stepPadMode(deck, -1, true); // undo the single tap's move
+        this.flipPadBank(deck);
+        return;
+      }
+      deck._modeAt = now;
+      this.stepPadMode(deck, 1);
+    }
+
+    stepPadMode(deck, dir, silent) {
+      const i = PAD_MODES.indexOf(deck.padMode || 'hotcue');
+      deck.padMode = PAD_MODES[(i + dir + PAD_MODES.length) % PAD_MODES.length];
+      if (deck.padMode !== 'hotcue') deck.midiPadBank = 0;
+      this.configureMidiPads(deck);
+      if (!silent) U.toast('Deck ' + deck.id + ' pads → ' + PAD_MODE_LABEL[deck.padMode], 'ok');
+    }
+
+    flipPadBank(deck) {
+      deck.padMode = 'hotcue';
+      deck.midiPadBank = deck.midiPadBank ? 0 : 1;
+      this.configureMidiPads(deck);
+      const b = deck.midiPadBank;
+      U.toast('Deck ' + deck.id + ' pads → hot cues ' + (b * 4 + 1) + '–' + (b * 4 + 4), 'ok');
+    }
+
+    // Binds the four pads and their shift row to whichever page is showing.
+    configureMidiPads(deck) {
+      if (!this.midi) return;
       const ch = deck.id === 'A' ? 5 : 6;
+      const bank = deck.midiPadBank || 0;
+      const mode = deck.padMode || 'hotcue';
+      const p = 'deck:' + deck.id + ':';
       for (let i = 0; i < 4; i++) {
-        this.midi.map['ch' + ch + ':note:' + (20 + i)] = 'deck:' + deck.id + ':hotcue:' + (bank * 4 + i);
-        this.midi.map['ch' + ch + ':note:' + (28 + i)] = 'deck:' + deck.id + ':hotcueclear:' + (bank * 4 + i);
+        const pad = 'ch' + ch + ':note:' + (20 + i);
+        const shift = 'ch' + ch + ':note:' + (28 + i);
+        if (mode === 'loop') {
+          this.midi.map[pad] = p + 'looppad:' + i;
+          this.midi.map[shift] = p + 'loopexit';
+        } else if (mode === 'fx') {
+          this.midi.map[pad] = p + 'fxpad:' + i;
+          this.midi.map[shift] = p + 'fxoff';
+        } else if (mode === 'sampler') {
+          this.midi.map[pad] = p + 'samplepad:' + i;
+          this.midi.map[shift] = p + 'samplestop:' + i;
+        } else {
+          this.midi.map[pad] = p + 'hotcue:' + (bank * 4 + i);
+          this.midi.map[shift] = p + 'hotcueclear:' + (bank * 4 + i);
+        }
       }
       U.store.set('midiMap', this.midi.map);
-      U.toast('Deck ' + deck.id + ' pads → hot cues ' + (bank * 4 + 1) + '–' + (bank * 4 + 4), 'ok');
+      this.syncPadModeChip(deck);
+    }
+
+    syncPadModeChip(deck) {
+      const el = deck.view && deck.view.el.querySelector('[data-act="padmode"]');
+      if (!el) return;
+      const mode = deck.padMode || 'hotcue';
+      const bank = deck.midiPadBank || 0;
+      el.textContent = mode === 'hotcue' ? 'CUES ' + (bank * 4 + 1) + '-' + (bank * 4 + 4) : PAD_MODE_LABEL[mode];
+      el.classList.toggle('on', mode !== 'hotcue');
+    }
+
+    togglePadFx(deck, type) {
+      const on = deck.fxEnabled && deck.fxType === type;
+      this.setDeckFx(deck, on ? 'NONE' : type);
+      if (!on) U.toast('Deck ' + deck.id + ' FX → ' + type, 'ok');
+    }
+
+    setDeckFx(deck, type) {
+      const sel = deck.view.el.querySelector('[data-ref="fxType"]');
+      if (sel) sel.value = type;
+      deck.fx.setType(type);
+      deck.fxType = type;
+      deck.fxEnabled = type !== 'NONE';
+      deck.fx.setAmount(deck.fxEnabled ? deck.fxAmount : 0);
+      this.syncFxButton(deck);
     }
 
     // PLAY + SHIFT on the Go: back to the cue point and run.
@@ -356,9 +470,95 @@
       if (!deck.playing) deck.toggle();
     }
 
+    grabPlatter(deck) {
+      if (!deck.loaded || !deck.vinylMode || deck.scratching) return;
+      deck.beginScratch();
+    }
+
+    releasePlatter(deck) {
+      if (deck.scratching) deck.endScratch();
+    }
+
+    // SHIFT + LOAD B on the Go, and the jog touch sensor it enables.
+    toggleVinyl(force) {
+      const on = force == null ? !this.decks.A.vinylMode : !!force;
+      ['A', 'B'].forEach((id) => {
+        this.decks[id].vinylMode = on;
+      });
+      U.toast(on ? 'Vinyl mode ON — the jog scratches when touched' : 'Vinyl mode OFF — the jog bends only', 'ok');
+    }
+
     togglePfl(deck) {
       deck.setCue(!deck.cueOn);
       if (deck.ui.pfl) deck.ui.pfl.classList.toggle('on', !!deck.cueOn);
+    }
+
+    // LOAD on the mixer loads the selected track; a quick second press clones the
+    // other deck onto this one, which is how VirtualDJ's mapper reads the button
+    // ("doubleclick ? clone_from_deck : load").
+    pressLoad(deckId) {
+      const now = performance.now();
+      this._loadTap = this._loadTap || {};
+      if (this._loadTap[deckId] && now - this._loadTap[deckId] < 450) {
+        this._loadTap[deckId] = 0;
+        this.cloneDeck(deckId);
+        return;
+      }
+      this._loadTap[deckId] = now;
+      this.loadSelected(deckId);
+    }
+
+    // Instant double: the same track, at the same tempo and position, on the
+    // other deck — beat-matched by definition, so the two can be swapped.
+    async cloneDeck(deckId) {
+      const to = this.decks[deckId];
+      const from = this.decks[deckId === 'A' ? 'B' : 'A'];
+      if (!from.loaded) {
+        U.toast('Nothing on deck ' + from.id + ' to clone', 'bad');
+        return false;
+      }
+      const wasPlaying = from.playing;
+      const pos = from.position;
+      to.load(from.track);
+      to.setRate(from.rate, true);
+      to.pitchRange = from.pitchRange;
+      if (to.ui && to.ui.pitchFader) {
+        to.ui.pitchFader.set((from.rate - 1) * 100 / from.pitchRange);
+      }
+      to.seek(pos);
+      if (wasPlaying) await to.play();
+      U.toast('Deck ' + deckId + ' ← ' + from.track.name + ' (cloned from ' + from.id + ')', 'ok');
+      return true;
+    }
+
+    // One line in tdj-log.txt per launch: the audio outputs the browser can see.
+    // The Go's headphone jack only exists for us once Windows exposes it as its
+    // own playback device, so this is the line that answers whether it does.
+    async reportAudioOutputs() {
+      if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) {
+        U.report('audio: this browser cannot list output devices at all');
+        return;
+      }
+      let outputs = [];
+      try {
+        outputs = await this.engine.outputs();
+      } catch (err) {
+        U.report('audio: listing output devices failed: ' + err.message);
+        return;
+      }
+      const named = outputs.filter((d) => d.label);
+      const list = outputs.map((d, i) => d.label || 'output ' + (i + 1) + ' (name hidden)');
+      const sink = typeof document.createElement('audio').setSinkId === 'function';
+      const controller = outputs.find((d) => /numark|mixtrack|usb audio device/i.test(d.label || ''));
+      const parts = [
+        'audio: ' + outputs.length + ' output(s)' + (list.length ? ': ' + list.join(' | ') : ' (none reported)'),
+        'cue to a chosen output: ' + (sink ? 'available' : 'NOT available in this browser'),
+      ];
+      if (controller) parts.push('controller interface visible as its own output: ' + controller.label);
+      if (outputs.length && !named.length) {
+        parts.push('Windows hides the names until this page is allowed to see devices');
+      }
+      U.report(parts.join(' — '));
     }
 
     loadSelected(deckId) {
@@ -577,9 +777,15 @@
       document.getElementById('master-fader').appendChild(this.masterFader.el);
       this.midiTargets['app:master'] = (v01) => this.masterFader.set(v01);
       this.midiTargets['app:browse'] = (step) => this.browseLibrary(step);
+      // The Go's cue-level knob: how loud PFL is in the headphones.
+      this.midiTargets['app:cuelevel'] = (v01) => this.engine.setCue(v01);
       this.midiTargets['app:load'] = () => this.loadSelected(this.activeDeck);
-      this.midiTargets['app:load:A'] = () => this.loadSelected('A');
-      this.midiTargets['app:load:B'] = () => this.loadSelected('B');
+      this.midiTargets['app:load:A'] = () => this.pressLoad('A');
+      this.midiTargets['app:load:B'] = () => this.pressLoad('B');
+      this.midiTargets['app:vinyl'] = (v) => {
+        if (v <= 0.5) return;
+        this.toggleVinyl();
+      };
       // FADE FX on the mixer toggles the active deck's effect unit.
       this.midiTargets['app:fadefx'] = (v) => {
         if (v <= 0.5) return;
@@ -592,9 +798,15 @@
 
       document.getElementById('btn-record').addEventListener('click', () => this.toggleRecord());
       document.getElementById('btn-split').addEventListener('click', (e) => {
+        if (this.engine.cueDeviceId) {
+          U.toast('Cue is already on ' + (this.engine.cueDeviceLabel || 'the headphone output') + ' — split cue only applies to the shared output', 'bad');
+          return;
+        }
         this.engine.setSplitCue(!this.engine.splitCue);
         e.currentTarget.classList.toggle('on', this.engine.splitCue);
       });
+      document.getElementById('btn-cans').addEventListener('click', () => this.openHeadphones());
+      this.syncCueChip();
       document.getElementById('btn-midi').addEventListener('click', async () => {
         await this.midi.ensureAccess();
         this.openMidi();
@@ -841,6 +1053,13 @@
           break;
         case 'loopdbl':
           deck.doubleLoop();
+          break;
+        case 'padmode':
+          this.stepPadMode(deck, 1);
+          break;
+        case 'acap':
+        case 'inst':
+          deck.toggleStem(act === 'acap' ? 'acapella' : 'instrumental');
           break;
         case 'quant':
           this.quantize = !this.quantize;
@@ -1175,6 +1394,12 @@
     onDeckState(deck) {
       const pfl = document.querySelector('[data-act="pfl-' + deck.id + '"]');
       if (pfl) pfl.classList.toggle('on', !!deck.cueOn);
+      const view = deck.view;
+      if (!view || !view.el) return;
+      const acap = view.el.querySelector('[data-act="acap"]');
+      if (acap) acap.classList.toggle('on', deck.stemMode === 'acapella');
+      const inst = view.el.querySelector('[data-act="inst"]');
+      if (inst) inst.classList.toggle('on', deck.stemMode === 'instrumental');
     }
 
     /* --------------------------------------------------------------- chrome */
@@ -1206,6 +1431,114 @@
       document.getElementById('modal').classList.remove('show');
     }
 
+    /* --------------------------------------------------------- cue routing */
+
+    // The console has one output until a second is chosen, and the cue bus (PFL)
+    // follows that choice. Selecting the controller's headphone jack as its own
+    // output puts PFL in the headphones only, including on the deck the
+    // crossfader has faded out — which is how you time the next track in.
+    async openHeadphones() {
+      const eng = this.engine;
+      let outs = [];
+      try {
+        outs = await eng.outputs();
+      } catch (err) {
+        outs = [];
+      }
+      const esc = (s) =>
+        String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+      const routed = !!eng.cueDeviceId;
+      const rows = outs
+        .filter((d) => d.deviceId && d.deviceId !== 'default' && d.deviceId !== 'communications')
+        .map(
+          (d) =>
+            '<button class="chip' + (routed && d.deviceId === eng.cueDeviceId ? ' on' : '') +
+            '" data-cans="' + esc(d.deviceId) + '">' +
+            esc(d.label || 'Output ' + String(d.deviceId).slice(0, 8)) +
+            '</button>'
+        )
+        .join('');
+      const canPick = !!(navigator.mediaDevices && navigator.mediaDevices.selectAudioOutput);
+      // Chrome hides output names and ids until the origin has been granted a
+      // device once, so a browser without its own picker needs a reveal step
+      // before it can offer anything to choose.
+      const needReveal = !canPick && !outs.some((d) => d.deviceId);
+      this.openModal(
+        'Headphone output',
+        '<p>' +
+          (routed
+            ? 'Cue bus on <b>' + esc(eng.cueDeviceLabel || 'a separate output') + '</b> — PFL is heard in the headphones only.'
+            : 'The cue bus is mixed into the master. Pick the output your headphones are plugged into to hear PFL on its own.') +
+          '</p>' +
+          '<p>With a separate cue output you can hold a deck in the headphones while the crossfader sits at the other side, ' +
+          'set its cue and time it, then fade it in. PFL is tapped before the channel fader, so the faded-out deck still comes through.</p>' +
+          (canPick
+            ? '<div class="midi-actions"><button class="chip" id="cans-pick">PICK OUTPUT…</button></div>'
+            : needReveal
+              ? '<div class="midi-actions"><button class="chip" id="cans-reveal">REVEAL OUTPUTS…</button></div>'
+              : '') +
+          '<h3>Outputs</h3><div class="midi-actions">' +
+          (rows || '<p>No separate outputs are listed. Plug the controller in, then use PICK OUTPUT…</p>') +
+          '</div>' +
+          '<div class="midi-actions"><button class="chip' + (routed ? '' : ' on') + '" id="cans-off">MASTER + SPLIT CUE</button></div>'
+      );
+      const on = (id, fn) => {
+        const b = document.getElementById(id);
+        if (b) b.addEventListener('click', fn);
+      };
+      on('cans-pick', async () => {
+        try {
+          const dev = await navigator.mediaDevices.selectAudioOutput();
+          await this.routeCueDevice(dev.deviceId, dev.label);
+        } catch (err) {
+          if (err && err.name === 'NotAllowedError') U.toast('No output chosen');
+          else U.toast('Could not use that output: ' + (err && err.message ? err.message : err), 'bad');
+        }
+      });
+      on('cans-reveal', async () => {
+        try {
+          const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+          stream.getTracks().forEach((t) => t.stop());
+          U.toast('Outputs revealed — pick the headphone device', 'ok');
+        } catch (err) {
+          U.toast('Outputs stay hidden until device access is allowed', 'bad');
+        }
+        this.openHeadphones();
+      });
+      on('cans-off', () => this.routeCueDevice('', ''));
+      U.$$('[data-cans]', document.getElementById('modal-body')).forEach((btn) => {
+        btn.addEventListener('click', () => this.routeCueDevice(btn.dataset.cans, btn.textContent));
+      });
+    }
+
+    async routeCueDevice(id, label) {
+      const eng = this.engine;
+      try {
+        await eng.setCueDevice(id, label);
+      } catch (err) {
+        U.toast('Cue output: ' + (err && err.message ? err.message : err), 'bad');
+        return;
+      }
+      this.syncCueChip();
+      this.closeModal();
+      U.toast(
+        id
+          ? 'Cue bus → ' + (eng.cueDeviceLabel || 'headphone output') + ' · PFL is headphones-only now'
+          : 'Cue bus back on the master · use SPLIT CUE for one-ear monitoring',
+        'ok'
+      );
+    }
+
+    syncCueChip() {
+      const btn = document.getElementById('btn-cans');
+      if (!btn) return;
+      const on = !!this.engine.cueDeviceId;
+      btn.classList.toggle('on', on);
+      btn.title = on
+        ? 'Cue bus is on ' + (this.engine.cueDeviceLabel || 'a separate output') + ' — click to change'
+        : 'Send the PFL/cue bus to the controller headphone output';
+    }
+
     openHelp() {
       const rows = [
         ['Space', 'Play / pause the focused deck'],
@@ -1234,17 +1567,25 @@
           '<ul>' +
           '<li><b>Import</b> audio files (or drop them anywhere) — each track is decoded, analysed for a waveform and tempo, and added to the library.</li>' +
           '<li><b>Load</b> a track to A or B from the library, then hit play. <b>SYNC</b> matches tempo and beat phase to the other deck.</li>' +
-          '<li><b>Tempo</b>: the pitch fader changes speed like a turntable; <b>KEY</b> turns on master tempo, which shifts pitch back so the key stays put.</li>' +
-          '<li><b>Jog</b>: drag the wheel up or down to grab and scratch the waveform, exactly like holding a platter.</li>' +
+          '<li><b>SHIFT + SYNC</b> on the controller puts that deck back to its own tempo, and <b>double-tapping LOAD A/B</b> ' +
+          'clones the other deck onto this one at its tempo and position — the instant double.</li>' +
+          '<li><b>Tempo</b>: the pitch fader changes speed like a turntable; a controller fader is read at 14-bit, so fine nudges are possible. <b>KEY</b> turns on master tempo, which shifts pitch back so the key stays put.</li>' +
+          '<li><b>Jog</b>: drag the wheel, or touch the controller\'s platter, to grab and scratch the waveform like a record. ' +
+          '<b>SHIFT + LOAD B</b> switches vinyl mode; with it off the jog only bends the tempo.</li>' +
           '<li><b>Loops</b> are beat-length and quantised to the grid. <b>IN</b>/<b>OUT</b> set a manual loop.</li>' +
           '<li><b>Recording</b> captures the master output (post-limiter) and saves a 16-bit WAV.</li>' +
           '<li><b>MIDI</b>: a Numark Mixtrack Go maps itself as soon as it is plugged in. For any other controller, open the MIDI panel, switch on LEARN, then click a knob, fader, pad or transport button and move that control on your device.</li>' +
+          '<li><b>Pad pages</b>: the four pads on the controller follow a page you pick with its <b>MODE</b> button — ' +
+          'HOT CUES (shift clears the cue), LOOPS 1/2/4/8 (shift exits), FX DELAY/REVERB/FLANGER/PHASER (shift kills the FX) ' +
+          'and SAMPLER (shift stops that pad). Double-tap MODE on hot cues to reach hot cues 5–8. The <b>PADS</b> button on each deck shows and changes the page.</li>' +
           '<li><b>Remix pads</b> take any audio file or a track dragged from the library. A click fires a pad, a second click stops it, ' +
           '<b>LOOP</b> keeps it running, <b>LAYER</b> lets pads stack (off = one pad at a time) and <b>STOP</b> clears them all.</li>' +
           '<li><b>FOLDER</b> scans a whole music folder, subfolders included, and adds every audio file to the library.</li>' +
           '</ul>' +
           '<h3>Known limits</h3>' +
-          '<p>Cue/PFL monitoring shares the master output, so use headphones with SPLIT CUE to hear the cue bus on the left ear. ' +
+          '<p><b>Cue</b>: PFL is tapped before the channel fader, so a deck the crossfader has faded out is still heard. ' +
+          'Click <b>CANS</b> to send the cue bus to the controller headphone output and it plays there only; ' +
+          'with no separate output it shares the master, where <b>SPLIT CUE</b> puts it in the left ear. ' +
           'Library state is per-session: browsers cannot re-read local files after a reload, though cue points and BPM are remembered per file. ' +
           'Tempo changes are turntable-style by default; keylock is a granular shifter and can add slight artefacts at large tempo jumps.</p>' +
           '<p>Effects: DELAY, REVERB, FLANGER, PHASER, CRUSH, STUTTER. Drag a knob vertically, shift-drag for fine control, double-click to reset.</p>'
@@ -1298,8 +1639,10 @@
           '<div class="midi-map">' + (mapRows || '<p>No bindings yet.</p>') + '</div>' +
           '<p>Every press is written to <b>tdj-log.txt</b> while TRACE is on, with the channel, ' +
           'note/CC and the binding it found — so a control that does nothing can be identified from the log. ' +
-          'The Go\'s ACAPELLA, INSTRUMENTAL, SHIFT and jog-touch buttons have no equivalent in this console ' +
-          'and stay unbound; everything else on the unit is mapped.</p>' +
+          '<b>ACAPELLA</b> keeps the centre channel (where the vocal normally sits) and <b>INSTRUMENTAL</b> cancels it, ' +
+          'both on the deck itself and on the controller. <b>Touching the jog</b> grabs the platter and <b>SHIFT + LOAD B</b> ' +
+          'switches vinyl mode, which is what lets the jog scratch. Only SHIFT + LOAD A (the Filter/EQ-Low switch) stays ' +
+          'unbound, because this console has a FILTER and a LOW knob on every deck.</p>' +
           '<h3>Incoming</h3><div class="midi-log">' + log + '</div>'
       );
 

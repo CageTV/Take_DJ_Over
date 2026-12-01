@@ -21,6 +21,9 @@
       this.pitchPct = 0;
       this.pitchRange = 8;
       this.keylock = false;
+      // Vinyl mode on = the platter can be grabbed and scratched (SHIFT + LOAD B
+      // on the Mixtrack Go switches it for both decks).
+      this.vinylMode = true;
       this.segPos = 0;
       this.segTime = 0;
       this.segRate = 1;
@@ -104,7 +107,44 @@
         this.srcGain.connect(this.trim);
       }
 
-      this.trim.connect(this.eq.low);
+      // Vocal isolation between trim and EQ: ACAPELLA keeps the centre channel,
+      // INSTRUMENTAL keeps the sides and cancels the centre. A real stem split
+      // needs a model; mid/side is the one that runs in the browser, and it is
+      // what these two buttons on the controller do.
+      this.stemMode = 'off';
+      this.stemDry = ctx.createGain();
+      this.stemDry.gain.value = 1;
+      this.stemSplit = ctx.createChannelSplitter(2);
+      this.stemMid = ctx.createGain();
+      this.stemMid.gain.value = 0.5;
+      this.stemSide = ctx.createGain();
+      this.stemSide.gain.value = 0.5;
+      this.stemSideR = ctx.createGain();
+      this.stemSideR.gain.value = -0.5;
+      this.stemMidOut = ctx.createGain();
+      this.stemMidOut.gain.value = 0;
+      this.stemSideOut = ctx.createGain();
+      this.stemSideOut.gain.value = 0;
+      this.stemMerge = ctx.createChannelMerger(2);
+      this.stemSum = ctx.createGain();
+
+      this.trim.connect(this.stemDry);
+      this.stemDry.connect(this.stemSum);
+      this.trim.connect(this.stemSplit);
+      this.stemSplit.connect(this.stemMid, 0);
+      this.stemSplit.connect(this.stemMid, 1);
+      this.stemSplit.connect(this.stemSide, 0);
+      this.stemSplit.connect(this.stemSideR, 1);
+      this.stemSideR.connect(this.stemSide);
+      this.stemMid.connect(this.stemMidOut);
+      this.stemSide.connect(this.stemSideOut);
+      // The isolated part is mono, so it goes to both ears.
+      this.stemMidOut.connect(this.stemMerge, 0, 0);
+      this.stemMidOut.connect(this.stemMerge, 0, 1);
+      this.stemSideOut.connect(this.stemMerge, 0, 0);
+      this.stemSideOut.connect(this.stemMerge, 0, 1);
+      this.stemMerge.connect(this.stemSum);
+      this.stemSum.connect(this.eq.low);
       this.eq.low.connect(this.eq.mid);
       this.eq.mid.connect(this.eq.high);
       this.eq.high.connect(this.filterLP);
@@ -113,7 +153,10 @@
       this.fx.output.connect(this.chGain);
       this.chGain.connect(this.xfGain);
       this.xfGain.connect(this.engine.masterIn);
-      this.chGain.connect(this.cueSend);
+      // PFL/cue is tapped before the channel fader, like a real mixer: a deck that
+      // is faded out still plays in the headphones, which is the whole point of
+      // cueing the next track before you bring it in.
+      this.fx.output.connect(this.cueSend);
       this.cueSend.connect(this.engine.cueBus);
       this.chGain.connect(this.meterSplit);
       this.meterSplit.connect(this.meterL, 0);
@@ -339,6 +382,16 @@
 
     setPitchPct(pct) {
       this.setRate(1 + pct / 100);
+    }
+
+    // SHIFT + SYNC on the Go (VirtualDJ calls it pitch_reset): back to the
+    // track's own tempo, with the on-screen fader following it home.
+    resetPitch() {
+      if (!this.buffer) return;
+      this.setRate(1, true);
+      if (this.ui && this.ui.pitchFader) this.ui.pitchFader.set(0);
+      U.toast('Deck ' + this.id + ' tempo reset', 'ok');
+      this.app.onDeckState(this);
     }
 
     bend(dir) {
@@ -605,6 +658,44 @@
         this.filterHP.frequency.setTargetAtTime(20 * Math.pow(9000 / 20, v), t, 0.02);
       }
       this.filterValue = v;
+    }
+
+    /* --------------------------------------------------------- vocal split */
+
+    // 'off' passes the track through untouched; 'acapella' keeps the centre
+    // (where a lead vocal normally sits) and 'instrumental' keeps everything
+    // panned away from it. Short cross-ramps, because a step would click.
+    setStem(mode) {
+      if (!this.stemSum) return false;
+      mode = mode === 'acapella' || mode === 'instrumental' ? mode : 'off';
+      this.stemMode = mode;
+      const t = this.engine.ctx.currentTime;
+      const ramp = (param, to) => {
+        param.cancelScheduledValues(t);
+        param.setValueAtTime(param.value, t);
+        param.linearRampToValueAtTime(to, t + 0.04);
+        param.setValueAtTime(to, t + 0.05);
+      };
+      ramp(this.stemDry.gain, mode === 'off' ? 1 : 0);
+      ramp(this.stemMidOut.gain, mode === 'acapella' ? 1 : 0);
+      ramp(this.stemSideOut.gain, mode === 'instrumental' ? 1 : 0);
+      this.app.onDeckState(this);
+      return true;
+    }
+
+    toggleStem(mode) {
+      if (!this.buffer) {
+        U.toast('Load a track on deck ' + this.id + ' first', 'bad');
+        return;
+      }
+      const next = this.stemMode === mode ? 'off' : mode;
+      this.setStem(next);
+      U.toast(
+        'Deck ' + this.id + ': ' +
+          (next === 'acapella' ? 'ACAPELLA — centre channel only' :
+            next === 'instrumental' ? 'INSTRUMENTAL — centre cancelled' : 'full track'),
+        'ok'
+      );
     }
 
     /* ------------------------------------------------------------- scratch */

@@ -12,6 +12,9 @@
       this.recorderAvailable = false;
       this.recording = false;
       this.splitCue = false;
+      this.cueDeviceId = '';
+      this.cueDeviceLabel = '';
+      this.cueEl = null;
       this.cueLevel = 0.75;
       this.masterLevel = 0.85;
     }
@@ -48,6 +51,13 @@
       this.cueGain = ctx.createGain();
       this.cueGain.gain.value = Math.pow(this.cueLevel, 2);
       this.cuePan = ctx.createStereoPanner();
+      // The cue bus leaves the app two ways: to the chosen headphone output, or —
+      // when none is chosen — folded into the master so SPLIT CUE can put it in
+      // one ear. With a real output chosen the master gets none of it, so PFL is
+      // heard only in the headphones.
+      this.cueToMaster = ctx.createGain();
+      this.cueToMaster.gain.value = 1;
+      this.cueStream = ctx.createMediaStreamDestination();
 
       this.masterIn.connect(this.masterGain);
       this.masterGain.connect(this.masterPan);
@@ -55,7 +65,9 @@
 
       this.cueBus.connect(this.cueGain);
       this.cueGain.connect(this.cuePan);
-      this.cuePan.connect(this.limiter);
+      this.cuePan.connect(this.cueToMaster);
+      this.cueToMaster.connect(this.limiter);
+      this.cueGain.connect(this.cueStream);
 
       this.limiter.connect(this.masterAnalyser);
       this.masterAnalyser.connect(ctx.destination);
@@ -121,10 +133,80 @@
 
     setSplitCue(on) {
       this.splitCue = !!on;
+      this._routeCue(!!this.cueDeviceId);
+    }
+
+    /* ------------------------------------------------------- cue output */
+
+    // Output devices the browser can reach. Labels stay blank until this origin
+    // has been granted a device once, which is why pickCueDevice() offers the
+    // browser's own picker when it has one.
+    async outputs() {
+      if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return [];
+      try {
+        const list = await navigator.mediaDevices.enumerateDevices();
+        return list.filter((d) => d.kind === 'audiooutput');
+      } catch (err) {
+        return [];
+      }
+    }
+
+    // A controller's headphone jack shows up as its own playback device, so the
+    // cue bus can leave on a different device from the master. One AudioContext
+    // cannot address two devices, so the cue is handed to an <audio> element
+    // playing this context's stream and that element is moved to the device.
+    async setCueDevice(id, label) {
+      if (!this.ctx) return false;
+      if (!id) {
+        this.cueDeviceId = '';
+        this.cueDeviceLabel = '';
+        if (this.cueEl) {
+          try {
+            this.cueEl.pause();
+          } catch (err) {}
+          try {
+            this.cueEl.srcObject = null;
+          } catch (err) {}
+        }
+        this._routeCue(false);
+        return true;
+      }
+      if (!this.cueEl) {
+        const el = document.createElement('audio');
+        el.autoplay = true;
+        el.setAttribute('playsinline', '');
+        el.style.display = 'none';
+        document.body.appendChild(el);
+        this.cueEl = el;
+      }
+      if (typeof this.cueEl.setSinkId !== 'function') {
+        throw new Error('this browser cannot send audio to a chosen output');
+      }
+      this.cueEl.srcObject = this.cueStream.stream;
+      await this.cueEl.setSinkId(id);
+      try {
+        await this.cueEl.play();
+      } catch (err) {
+        this.cueDeviceId = '';
+        this.cueDeviceLabel = '';
+        this._routeCue(false);
+        throw new Error('the headphone output would not start');
+      }
+      this.cueDeviceId = id;
+      this.cueDeviceLabel = label || '';
+      this._routeCue(true);
+      return true;
+    }
+
+    _routeCue(toDevice) {
+      this.cueToDevice = !!toDevice;
       if (!this.ctx) return;
       const t = this.ctx.currentTime;
-      this.masterPan.pan.setTargetAtTime(this.splitCue ? 1 : 0, t, 0.02);
-      this.cuePan.pan.setTargetAtTime(this.splitCue ? -1 : 0, t, 0.02);
+      this.cueToMaster.gain.setTargetAtTime(toDevice ? 0 : 1, t, 0.02);
+      // Split cue only makes sense on a shared output: master hard right, cue
+      // hard left. A dedicated cue output stays centred and split is ignored.
+      this.masterPan.pan.setTargetAtTime(toDevice ? 0 : this.splitCue ? 1 : 0, t, 0.02);
+      this.cuePan.pan.setTargetAtTime(!toDevice && this.splitCue ? -1 : 0, t, 0.02);
     }
 
     // ------------------------------------------------------------ recording

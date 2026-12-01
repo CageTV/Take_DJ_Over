@@ -62,8 +62,17 @@ const app = {
     'deck:A:play': (v) => { if (v > 0.5) fired.push(['A:play', v]); },
     'deck:B:play': (v) => { if (v > 0.5) fired.push(['B:play', v]); },
     'deck:A:pitch': (v) => fired.push(['A:pitch', v]),
+    'deck:B:pitch': (v) => fired.push(['B:pitch', v]),
+    'deck:A:acapella': (v) => { if (v > 0.5) fired.push(['A:acapella', v]); },
+    'deck:B:instrumental': (v) => { if (v > 0.5) fired.push(['B:instrumental', v]); },
     'deck:A:jog': (v) => fired.push(['A:jog', v]),
     'app:browse': (v) => fired.push(['browse', v]),
+    'app:cuelevel': (v) => fired.push(['cuelevel', v]),
+    'app:vinyl': (v) => { if (v > 0.5) fired.push(['vinyl', v]); },
+    'deck:A:jogtouch': (v) => fired.push(['A:jogtouch', v]),
+    'deck:A:pitchreset': (v) => { if (v > 0.5) fired.push(['A:pitchreset', v]); },
+    'deck:B:pitchreset': (v) => { if (v > 0.5) fired.push(['B:pitchreset', v]); },
+    'deck:B:jogtouch': (v) => fired.push(['B:jogtouch', v]),
   },
   onMidiChange() {},
 };
@@ -124,7 +133,7 @@ check('LED note-off sent to output', !!off, JSON.stringify(sent));
 // Mixtrack Go: the same note on two MIDI channels must stay on two decks.
 fired.length = 0;
 midi.applyPreset('mixtrackgo');
-check('mixtrack go preset installed', Object.keys(midi.map).length === 45, Object.keys(midi.map).length + ' bindings');
+check('mixtrack go preset installed', Object.keys(midi.map).length === 57, Object.keys(midi.map).length + ' bindings');
 
 midi.handle({ data: [0x90, 0, 127] }, midi.inputs[0]);
 midi.handle({ data: [0x91, 0, 127] }, midi.inputs[0]);
@@ -149,6 +158,69 @@ midi.handle({ data: [0xb0, 9, 64] }, midi.inputs[0]);
 midi.handle({ data: [0xb0, 9, 127] }, midi.inputs[0]);
 check('centred pitch fader is neutral at 64', fired[0] && Math.abs(fired[0][1] - 0.5) < 1e-9, JSON.stringify(fired[0]));
 check('pitch fader reaches the top of its range', fired[1] && Math.abs(fired[1][1] - 1) < 1e-9, JSON.stringify(fired[1]));
+
+// 14-bit tempo: CC 9 coarse + CC 41 fine is one control
+midi.hiRes = {};
+fired.length = 0;
+midi.handle({ data: [0xb0, 41, 127] }, midi.inputs[0]);
+check('the fine half alone does not jump the pitch', fired.length === 0, JSON.stringify(fired));
+
+midi.handle({ data: [0xb0, 9, 100] }, midi.inputs[0]);
+const coarseOnly = fired[fired.length - 1];
+check('a lone coarse fader move still moves the pitch', coarseOnly[0] === 'A:pitch' && Math.abs(coarseOnly[1] - 100 / 127) < 0.03, JSON.stringify(coarseOnly[1]));
+
+midi.handle({ data: [0xb0, 41, 127] }, midi.inputs[0]);
+const pair = fired[fired.length - 1];
+check('coarse + fine combine into a 14-bit value', Math.abs(pair[1] - (100 * 128 + 127) / 16383) < 1e-9, JSON.stringify(pair[1]));
+
+const before14 = pair[1];
+midi.handle({ data: [0xb0, 41, 126] }, midi.inputs[0]);
+const fineStep = fired[fired.length - 1][1] - before14;
+check('one fine step is 16384ths, not 128ths', Math.abs(fineStep + 1 / 16383) < 1e-9 && Math.abs(fineStep) < 1 / 127 / 10, fineStep);
+
+fired.length = 0;
+midi.handle({ data: [0xb1, 9, 64] }, midi.inputs[0]);
+midi.handle({ data: [0xb1, 41, 0] }, midi.inputs[0]);
+const pairB = fired[fired.length - 1];
+check('deck B tempo fader is 14-bit too', pairB[0] === 'B:pitch' && Math.abs(pairB[1] - 8192 / 16383) < 1e-9, JSON.stringify(pairB));
+
+check('both tempo fader halves are bound', midi.map['ch1:cc:41'] === 'deck:A:pitch' && midi.map['ch2:cc:41'] === 'deck:B:pitch', midi.map['ch1:cc:41'] + ' / ' + midi.map['ch2:cc:41']);
+
+// ACAPELLA / INSTRUMENTAL
+// jog touch sensor and vinyl mode, both from the Go's own manual
+fired.length = 0;
+midi.handle({ data: [0x90, 80, 127] }, midi.inputs[0]);
+midi.handle({ data: [0x80, 80, 0] }, midi.inputs[0]);
+midi.handle({ data: [0x91, 80, 127] }, midi.inputs[0]);
+check('jog touch reports press and release per deck',
+  fired[0] && fired[0][0] === 'A:jogtouch' && fired[0][1] === 1 &&
+  fired[1] && fired[1][0] === 'A:jogtouch' && fired[1][1] === 0 &&
+  fired[2] && fired[2][0] === 'B:jogtouch' && fired[2][1] === 1,
+  JSON.stringify(fired));
+
+fired.length = 0;
+midi.handle({ data: [0x90, 6, 127] }, midi.inputs[0]);
+midi.handle({ data: [0x91, 6, 127] }, midi.inputs[0]);
+check('shift + sync resets each deck\'s tempo', fired[0] && fired[0][0] === 'A:pitchreset' && fired[1] && fired[1][0] === 'B:pitchreset', JSON.stringify(fired));
+
+fired.length = 0;
+midi.handle({ data: [0x9f, 73, 127] }, midi.inputs[0]);
+check('shift + load B switches vinyl mode', fired[0] && fired[0][0] === 'vinyl', JSON.stringify(fired));
+
+fired.length = 0;
+midi.handle({ data: [0xbf, 12, 96] }, midi.inputs[0]);
+check('the mixer cue-level knob drives the headphone level', fired[0] && fired[0][0] === 'cuelevel' && Math.abs(fired[0][1] - 96 / 127) < 1e-9, JSON.stringify(fired[0]));
+
+check('acapella and instrumental are bound', midi.map['ch1:note:70'] === 'deck:A:acapella' && midi.map['ch2:note:70'] === 'deck:B:acapella' && midi.map['ch1:note:72'] === 'deck:A:instrumental' && midi.map['ch2:note:72'] === 'deck:B:instrumental', midi.map['ch1:note:70'] + ' / ' + midi.map['ch2:note:72']);
+
+fired.length = 0;
+midi.handle({ data: [0x90, 70, 127] }, midi.inputs[0]);
+midi.handle({ data: [0x91, 72, 127] }, midi.inputs[0]);
+check('ACAPELLA fires deck A, INSTRUMENTAL fires deck B', fired[0] && fired[0][0] === 'A:acapella' && fired[1] && fired[1][0] === 'B:instrumental', JSON.stringify(fired));
+
+fired.length = 0;
+midi.handle({ data: [0x90, 70, 0] }, midi.inputs[0]);
+check('releasing ACAPELLA does not toggle it back', fired.length === 0, JSON.stringify(fired));
 
 fired.length = 0;
 midi.handle({ data: [0xb0, 6, 127] }, midi.inputs[0]);
@@ -195,7 +267,7 @@ const autoMidi = new goCtx.window.DJ.MIDI({ midiTargets: {}, onMidiChange() {} }
 await autoMidi.ensureAccess();
 check(
   'mixtrack go auto-maps on connect',
-  autoMidi.preset === 'mixtrackgo' && Object.keys(autoMidi.map).length === 45,
+  autoMidi.preset === 'mixtrackgo' && Object.keys(autoMidi.map).length === 57,
   autoMidi.preset + ' / ' + Object.keys(autoMidi.map).length + ' bindings'
 );
 
@@ -206,7 +278,7 @@ autoMidi.access = null;
 await autoMidi.ensureAccess();
 check(
   'an older preset of ours is refreshed on connect',
-  Object.keys(autoMidi.map).length === 45,
+  Object.keys(autoMidi.map).length === 57,
   Object.keys(autoMidi.map).length + ' bindings'
 );
 
