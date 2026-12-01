@@ -14,7 +14,7 @@ The zip carries its own Node runtime and its own ffmpeg, so nothing has to be in
 
 **Decks**
 - Two decks with jog-wheel scratching, pitch fader, master tempo (keylock), 8 hot cues, loops (in/out, half, double), quantise, SYNC, and an 8-beat AUTO MIX.
-- Split cue (master to one ear, cue bus to the other), per-channel trim, 3-band EQ, filter, and effects.
+- Split cue (mix to one ear, cue bus to the other), which switches on by itself when the machine reports one output, per-channel trim, 3-band EQ, filter, and effects.
 - Waveform overview and a zoomed beat view, tap tempo, and beat-grid nudging.
 
 **Library**

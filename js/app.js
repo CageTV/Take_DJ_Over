@@ -25,6 +25,9 @@
       this.midiLearnMode = false;
       this._lastText = 0;
       this._pickerTarget = null;
+      this._outputCount = 0;
+      this._splitManual = false;
+      this._devTimer = 0;
     }
 
     /* ------------------------------------------------------------- boot */
@@ -73,6 +76,7 @@
       this.setActiveDeck('A');
       this.updateAudioState();
       this.reportAudioOutputs();
+      this.watchAudioOutputs();
       setInterval(() => this.updateAudioState(), 1500);
       this.startFrameLoop();
       // Held back until the intro has cleared, or nobody reads it.
@@ -491,13 +495,21 @@
     togglePfl(deck) {
       deck.setCue(!deck.cueOn);
       if (deck.ui.pfl) deck.ui.pfl.classList.toggle('on', !!deck.cueOn);
-      // Cueing moves the deck into the headphones, so it only leaves the master
-      // once the cue bus has an output of its own. Say so instead of silencing it.
+      // One output only means the cue bus has nowhere of its own to go, so split
+      // cue comes on with the press and the cued deck is heard in one ear instead
+      // of going quiet. With a chosen output the deck leaves the master for it.
+      const auto = this.autoSplitCue();
       if (deck.cueOn && !this.engine.cueDeviceId && !this.engine.splitCue) {
         U.toast(
-          'Deck ' + deck.id + ' cued — press CANS and pick the headphones so it plays there and leaves the master, ' +
-            'or switch SPLIT CUE on to hear it in one ear',
+          'Deck ' + deck.id + ' cued with no cue output to play on — press SPLIT CUE to hear it in one ear, ' +
+            'or plug in a second output and pick it under CANS',
           'bad'
+        );
+      } else if (deck.cueOn && auto && !this._autoSplitTold) {
+        this._autoSplitTold = true;
+        U.toast(
+          'Deck ' + deck.id + ' cued — SPLIT CUE on: deck ' + deck.id + ' in the left ear, the mix in the right',
+          'ok'
         );
       }
       U.report(
@@ -560,6 +572,10 @@
         U.report('audio: listing output devices failed: ' + err.message);
         return;
       }
+      this._outputCount = outputs.length;
+      // One output means the cue bus has nowhere of its own to go. The count is
+      // what lets a cued deck leave the master without falling silent.
+      this.autoSplitCue();
       const named = outputs.filter((d) => d.label);
       const list = outputs.map((d, i) => d.label || 'output ' + (i + 1) + ' (name hidden)');
       const sink = typeof document.createElement('audio').setSinkId === 'function';
@@ -816,17 +832,22 @@
       );
 
       document.getElementById('btn-record').addEventListener('click', () => this.toggleRecord());
-      document.getElementById('btn-split').addEventListener('click', (e) => {
+      document.getElementById('btn-split').addEventListener('click', () => {
         if (this.engine.cueDeviceId) {
           U.toast('Cue is already on ' + (this.engine.cueDeviceLabel || 'the headphone output') + ' — split cue only applies to the shared output', 'bad');
           return;
         }
-        this.engine.setSplitCue(!this.engine.splitCue);
-        e.currentTarget.classList.toggle('on', this.engine.splitCue);
-        this.applyCueAssign();
+        // Switching it on by hand pins it against the automatic switch; switching
+        // it off by hand leaves the automatic fallback free to help on the next PFL.
+        this._splitManual = this.engine.splitCue ? false : true;
+        this.setSplitCue(!this.engine.splitCue);
+        if (!this.engine.splitCue && this.cueWanted()) {
+          U.toast('SPLIT CUE off — a cued deck has nowhere to play now', 'bad');
+        }
       });
       document.getElementById('btn-cans').addEventListener('click', () => this.openHeadphones());
       this.syncCueChip();
+      this.syncSplitChip();
       document.getElementById('btn-midi').addEventListener('click', async () => {
         await this.midi.ensureAccess();
         this.openMidi();
@@ -1488,14 +1509,15 @@
         '<p>' +
           (routed
             ? 'Cue bus on <b>' + esc(eng.cueDeviceLabel || 'a separate output') + '</b> — PFL is heard in the headphones only.'
-            : 'No separate headphone output is chosen, so a cued deck stays in the master. Pick the output your headphones are plugged into: a cued deck then leaves the master and plays there only.') +
+            : 'No separate headphone output is chosen. With one output the console switches SPLIT CUE on by itself when you press PFL, so a cued deck plays in one ear; with a second output, pick it below and a cued deck leaves the master and plays there only.') +
           '</p>' +
           '<p>With a separate cue output you can hold a deck in the headphones while the crossfader sits at the other side, ' +
           'set its cue and time it, then fade it in. PFL is tapped before the channel fader, so the faded-out deck still comes through.</p>' +
           (outs.length <= 1
             ? '<p><b>One output only:</b> Windows is reporting a single output to the browser, so the main and headphone sockets on the controller ' +
-              'are one stereo stream and the app cannot split them. Plug the headphones into a second output - a USB headset, or the PC headphone ' +
-              'jack - and pick it here; until then SPLIT CUE puts the cued deck in one ear.</p>'
+              'are one stereo stream and the app cannot split them. Pressing PFL switches SPLIT CUE on by itself, so the cued deck plays in the left ear ' +
+              'and the mix stays in the right. Plug the headphones into a second output - a USB headset, or the PC headphone jack - and pick it here for ' +
+              'real headphone cueing, with the master in both ears.</p>'
             : '') +
           (canPick
             ? '<div class="midi-actions"><button class="chip" id="cans-pick">PICK OUTPUT…</button></div>'
@@ -1545,6 +1567,13 @@
         return;
       }
       this.syncCueChip();
+      // A chosen output is the normal route: the cue bus leaves on that device,
+      // so split cue is not needed and goes off. Back on the shared output, the
+      // automatic split is re-armed so a cued deck stays audible.
+      this._splitManual = false;
+      this.engine.setSplitCue(false);
+      this.syncSplitChip();
+      if (!id) this.autoSplitCue();
       this.applyCueAssign();
       this.closeModal();
       U.toast(
@@ -1558,7 +1587,57 @@
     // Whether a cued deck leaves the master depends on where the cue bus is
     // going, so both decks re-run their assignment whenever that changes.
     applyCueAssign() {
-      ['A', 'B'].forEach((id) => this.decks[id]._applyAssign());
+      ['A', 'B'].forEach((id) => {
+        const deck = this.decks[id];
+        if (deck) deck._applyAssign();
+      });
+    }
+
+    // True while at least one deck is held on PFL.
+    cueWanted() {
+      return !!((this.decks.A && this.decks.A.cueOn) || (this.decks.B && this.decks.B.cueOn));
+    }
+
+    // Windows hands a single-interface controller to the browser as one output,
+    // so its main and headphone sockets are the same stereo stream and the cue
+    // bus has nowhere of its own to go. Split cue then switches on by itself:
+    // the cued deck plays in the left ear and the mix stays in the right. It goes
+    // off with the last PFL release, so the master is stereo whenever nothing is
+    // cued. A chosen output takes over as the normal route.
+    autoSplitCue() {
+      if (this._splitManual) return false;
+      const eng = this.engine;
+      const on = this.cueWanted() && !eng.cueDeviceId && (this._outputCount | 0) <= 1;
+      if (!!eng.splitCue === on) return false;
+      this.setSplitCue(on);
+      return true;
+    }
+
+    setSplitCue(on) {
+      this.engine.setSplitCue(on);
+      this.syncSplitChip();
+      this.applyCueAssign();
+    }
+
+    syncSplitChip() {
+      const btn = document.getElementById('btn-split');
+      if (!btn) return;
+      const on = !!this.engine.splitCue;
+      btn.classList.toggle('on', on);
+      btn.title = on
+        ? 'Split cue on — the mix in the right ear, the cue bus (PFL) in the left'
+        : 'Split cue: mix to the right ear, cue bus to the left — switches on by itself when there is only one output';
+    }
+
+    // Plugging a headset in adds an output and the browser says so here. The
+    // count decides whether a cued deck can leave the master at all.
+    watchAudioOutputs() {
+      const md = navigator.mediaDevices;
+      if (!md || !md.addEventListener) return;
+      md.addEventListener('devicechange', () => {
+        clearTimeout(this._devTimer);
+        this._devTimer = setTimeout(() => this.reportAudioOutputs(), 400);
+      });
     }
 
     syncCueChip() {
@@ -1616,7 +1695,8 @@
           '<h3>Known limits</h3>' +
           '<p><b>Cue</b>: a cued deck plays in the headphones <i>instead of</i> the master, so you can set it up on one side while the other side plays out. ' +
           'PFL is tapped before the channel fader, so a deck the crossfader has faded out is still heard. ' +
-          'Pick the headphone output under <b>CANS</b>; with none chosen the deck stays in the master, and <b>SPLIT CUE</b> puts the cue in one ear. ' +
+          'Pick the headphone output under <b>CANS</b>; when Windows reports a single output, pressing <b>PFL</b> switches <b>SPLIT CUE</b> on by itself, ' +
+          'so the cued deck plays in one ear and the mix in the other, and off again when the last deck is released. ' +
           'A controller Windows reports as a single output cannot be split by the browser - a second output (USB headset, PC headphone jack) is what gives true cueing. ' +
           'Library state is per-session: browsers cannot re-read local files after a reload, though cue points and BPM are remembered per file. ' +
           'Tempo changes are turntable-style by default; keylock is a granular shifter and can add slight artefacts at large tempo jumps.</p>' +
