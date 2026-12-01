@@ -3,3 +3,5 @@ dist/
 tmp-media/
 tdj-log.txt
 *.zip
+*.lnk
+midi-diag.*

@@ -124,7 +124,7 @@ check('LED note-off sent to output', !!off, JSON.stringify(sent));
 // Mixtrack Go: the same note on two MIDI channels must stay on two decks.
 fired.length = 0;
 midi.applyPreset('mixtrackgo');
-check('mixtrack go preset installed', Object.keys(midi.map).length === 38, Object.keys(midi.map).length + ' bindings');
+check('mixtrack go preset installed', Object.keys(midi.map).length === 45, Object.keys(midi.map).length + ' bindings');
 
 midi.handle({ data: [0x90, 0, 127] }, midi.inputs[0]);
 midi.handle({ data: [0x91, 0, 127] }, midi.inputs[0]);
@@ -154,6 +154,21 @@ fired.length = 0;
 midi.handle({ data: [0xb0, 6, 127] }, midi.inputs[0]);
 check('jog reports backwards for 127', fired[0] && fired[0][0] === 'A:jog' && fired[0][1] === -1, JSON.stringify(fired[0]));
 
+fired.length = 0;
+midi.handle({ data: [0xb0, 6, 65] }, midi.inputs[0]);
+check('jog backs up for 65 as well (two\'s complement)', fired[0] && fired[0][0] === 'A:jog' && fired[0][1] < 0, JSON.stringify(fired[0]));
+
+fired.length = 0;
+midi.handle({ data: [0xb0, 6, 63] }, midi.inputs[0]);
+check('jog goes forward for 63', fired[0] && fired[0][1] > 0, JSON.stringify(fired[0]));
+
+// every control the Go actually sends has to resolve to something
+check('MODE button sits on the pad channel', midi.map['ch5:note:0'] === 'deck:A:padmode' && midi.map['ch6:note:0'] === 'deck:B:padmode', midi.map['ch5:note:0']);
+check('play+shift restarts from the cue', midi.map['ch1:note:4'] === 'deck:A:restart' && midi.map['ch2:note:4'] === 'deck:B:restart');
+check('cue+shift goes back to the cue', midi.map['ch1:note:5'] === 'deck:A:cuego');
+check('fade fx is bound', midi.map['ch16:note:70'] === 'app:fadefx', midi.map['ch16:note:70']);
+check('shift pad row clears the same hot cue', midi.map['ch5:note:28'] === 'deck:A:hotcueclear:0' && midi.map['ch6:note:31'] === 'deck:B:hotcueclear:3');
+
 // plug in a Mixtrack Go: the layout must load itself
 const goStore = new Map();
 const goAccess = {
@@ -180,8 +195,19 @@ const autoMidi = new goCtx.window.DJ.MIDI({ midiTargets: {}, onMidiChange() {} }
 await autoMidi.ensureAccess();
 check(
   'mixtrack go auto-maps on connect',
-  autoMidi.preset === 'mixtrackgo' && Object.keys(autoMidi.map).length === 38,
+  autoMidi.preset === 'mixtrackgo' && Object.keys(autoMidi.map).length === 45,
   autoMidi.preset + ' / ' + Object.keys(autoMidi.map).length + ' bindings'
+);
+
+// our own older preset is refreshed so a controller gains the new controls
+autoMidi.applyPreset('mixtrackgo');
+autoMidi.map = { 'ch1:note:0': 'deck:A:play' };
+autoMidi.access = null;
+await autoMidi.ensureAccess();
+check(
+  'an older preset of ours is refreshed on connect',
+  Object.keys(autoMidi.map).length === 45,
+  Object.keys(autoMidi.map).length + ' bindings'
 );
 
 // an existing channel-aware map belongs to the user and is left alone

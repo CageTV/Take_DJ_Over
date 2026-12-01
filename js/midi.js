@@ -42,12 +42,17 @@
   // ch5, deck B's pads on ch6, the mixer on ch16. The Go's lower pad row is 20-23
   // (hotcues) and its upper row is 28-31 (shift: clears that hotcue).
   // CC 9 is the tempo fader's MSB — CC 0x29 is its LSB and is left unmapped.
+  // The MODE button sits on the pad channel (ch5/ch6, note 0), not on the deck
+  // channel, and PLAY+CUE each have a second, shifted note (4 and 5).
   const MIXTRACK_GO = {
     // deck A — transport, pads, channel strip
     'ch1:note:0': 'deck:A:play',
     'ch1:note:1': 'deck:A:cue',
     'ch1:note:2': 'deck:A:sync',
     'ch1:note:27': 'deck:A:pfl',
+    'ch5:note:0': 'deck:A:padmode',
+    'ch1:note:4': 'deck:A:restart',
+    'ch1:note:5': 'deck:A:cuego',
     'ch5:note:20': 'deck:A:hotcue:0',
     'ch5:note:21': 'deck:A:hotcue:1',
     'ch5:note:22': 'deck:A:hotcue:2',
@@ -65,6 +70,9 @@
     'ch2:note:1': 'deck:B:cue',
     'ch2:note:2': 'deck:B:sync',
     'ch2:note:27': 'deck:B:pfl',
+    'ch6:note:0': 'deck:B:padmode',
+    'ch2:note:4': 'deck:B:restart',
+    'ch2:note:5': 'deck:B:cuego',
     'ch6:note:20': 'deck:B:hotcue:0',
     'ch6:note:21': 'deck:B:hotcue:1',
     'ch6:note:22': 'deck:B:hotcue:2',
@@ -84,6 +92,7 @@
     'ch16:note:3': 'app:load:B',
     'ch16:note:7': 'app:load',
     'ch16:cc:0': 'app:browse',
+    'ch16:note:70': 'app:fadefx',
   };
 
   class MIDI {
@@ -96,11 +105,16 @@
       this.preset = U.store.get('midiPreset', '') || '';
       this.feedback = !!U.store.get('midiFeedback', false);
       this.learnTarget = null;
+      this.dirty = !!U.store.get('midiDirty', false);
+      this.traceOn = U.store.get('midiTrace', true);
+      this.traceSeen = new Map();
+      this.traceCount = 0;
       this.log = [];
       this.available = !!navigator.requestMIDIAccess;
       this.status = this.available ? 'idle' : 'unsupported';
       this.lastMessageAt = 0;
       this.messageCount = 0;
+      this.deviceReport = '';
     }
 
     /* ------------------------------------------------------------- access */
@@ -108,6 +122,7 @@
     async ensureAccess() {
       if (!this.available) {
         this.status = 'unsupported';
+        this.reportDevices();
         return false;
       }
       if (this.access) {
@@ -119,6 +134,7 @@
       } catch (err) {
         this.status = 'denied';
         console.warn('[midi] access denied:', err && err.message);
+        this.reportDevices();
         if (this.app.onMidiChange) this.app.onMidiChange();
         return false;
       }
@@ -135,19 +151,58 @@
         input.onmidimessage = (e) => this.handle(e, input);
       });
       this.status = this.inputs.length ? 'ready' : 'no-devices';
+      this.reportDevices();
       this.autoMap();
       if (this.app.onMidiChange) this.app.onMidiChange();
+    }
+
+    // Writes what Web MIDI can actually see to tdj-log.txt. A machine that
+    // cannot find the controller then says so in the log, with the exact port
+    // names Windows handed the browser, instead of failing silently.
+    reportDevices() {
+      const describe = (d) => {
+        const label = [d.name || '(unnamed)', d.manufacturer].filter(Boolean).join(' / ');
+        return d.state && d.state !== 'connected' ? label + ' (' + d.state + ')' : label;
+      };
+      const ins = this.inputs.map(describe);
+      const outs = this.outputs.map((d) => d.name || '(unnamed)');
+      const line = 'midi: ' + this.status + ' — ' + ins.length + ' input(s)' +
+        (ins.length ? ': ' + ins.join(' | ') : '') +
+        ' — ' + outs.length + ' output(s)' + (outs.length ? ': ' + outs.join(' | ') : '');
+      if (line === this.deviceReport) return;
+      this.deviceReport = line;
+      this.logLine(line);
+    }
+
+    logLine(line) {
+      try {
+        fetch('/log', { method: 'POST', headers: { 'x-tdj-convert': '1' }, body: line }).catch(() => {});
+      } catch (e) {
+        /* not served by launch.mjs: nothing to write to */
+      }
     }
 
     // Plug a known controller in and its full layout loads itself. An existing
     // channel-aware map is the user's own work and is left alone.
     autoMap() {
-      const device = this.inputs.find((i) => MIDI.PRESETS.mixtrackgo.match.test(i.name || ''));
+      const nameMatch = this.inputs.find((i) => MIDI.PRESETS.mixtrackgo.match.test(i.name || ''));
+      // Some Windows MIDI stacks name the port after the driver ("USB Audio
+      // Device", "MIDIIN2") and never the product. With one input there is
+      // nothing to choose between, so that single device gets the layout.
+      const only = !nameMatch && this.inputs.length === 1 ? this.inputs[0] : null;
+      const device = nameMatch || only;
       if (!device) return;
       const channelAware = Object.keys(this.map).some((k) => /^ch\d+:/.test(k));
-      if (channelAware) return;
+      // Our own preset is reloaded when a newer build adds controls; anything the
+      // user mapped or edited themselves is theirs and is never overwritten.
+      const ours = this.preset === 'mixtrackgo' && !this.dirty;
+      if (channelAware && !ours) return;
+      const size = Object.keys(MIDI.PRESETS.mixtrackgo.map).length;
+      if (ours && Object.keys(this.map).length === size) return;
       this.applyPreset('mixtrackgo');
-      U.toast('Numark Mixtrack Go detected — full mapping loaded', 'ok');
+      U.toast(only
+        ? 'MIDI input ' + (only.name || 'device') + ' — MixTrack Go layout loaded'
+        : 'Numark Mixtrack Go detected — full mapping loaded', 'ok');
     }
 
     statusText() {
@@ -158,9 +213,12 @@
           return 'MIDI access was blocked. Click MIDI again and allow the permission prompt.';
         case 'no-devices':
           return 'Access granted, but no MIDI input is connected. Plug the controller in — devices appear automatically.';
-        case 'ready':
+        case 'ready': {
+          const name = this.inputs.length === 1 ? (this.inputs[0].name || '').trim() : '';
           return this.inputs.length + ' input' + (this.inputs.length === 1 ? '' : 's') + ' connected' +
+            (name ? ' — ' + (name.length > 34 ? name.slice(0, 33) + '…' : name) : '') +
             (this.outputs.length ? ', ' + this.outputs.length + ' output' + (this.outputs.length === 1 ? '' : 's') : '');
+        }
         default:
           return 'Ready to connect.';
       }
@@ -198,11 +256,16 @@
       }
 
       const key = 'ch' + channel + ':' + base;
+      const bound = this.map[key] !== undefined ? this.map[key] : this.map[base];
 
       this.lastMessageAt = performance.now();
       this.messageCount++;
-      this.log.unshift((input.name || 'MIDI') + '  ch' + channel + '  ' + base + '  ' + d2);
+      this.log.unshift(
+        (input.name || 'MIDI') + '  ch' + channel + '  ' + base + '  ' + d2 +
+          (this.learnTarget ? '  → learn' : bound ? '  → ' + bound : '  → no binding')
+      );
       if (this.log.length > 80) this.log.pop();
+      this.trace(input, channel, base, d2, this.learnTarget ? 'learn' : bound || '');
 
       if (this.learnTarget) {
         const target = this.learnTarget;
@@ -215,15 +278,16 @@
         return;
       }
 
-      const action = this.map[key] !== undefined ? this.map[key] : this.map[base];
+      const action = bound;
       if (!action) return;
       const fire = this.app.midiTargets[action];
       if (!fire) return;
 
-      // Relative controls (jog wheels, encoders) report a direction, not a position.
+      // Relative controls (jog wheels, encoders) report a step, not a position.
       const dir = MIDI.RELATIVE[action];
       if (dir) {
-        fire((d2 === 127 ? 1 : -1) * dir, { relative: true });
+        const step = U.clamp(signedStep(d2), -4, 4);
+        if (step) fire(step * dir, { relative: true });
         return;
       }
       // Centred pots report 64 at the detent; keep that as the neutral position.
@@ -249,13 +313,21 @@
       }
       if (this.learnTarget && this.learnTarget.el) this.learnTarget.el.classList.remove('learning');
       this.learnTarget = { el, action };
+      this.markDirty();
       if (el) el.classList.add('learning');
       U.toast('Move a knob/fader/pad on your controller to bind ' + action);
+    }
+
+    // A map the user touched is theirs: auto-detection stops overwriting it.
+    markDirty() {
+      this.dirty = true;
+      U.store.set('midiDirty', true);
     }
 
     unbind(key) {
       delete this.map[key];
       U.store.set('midiMap', this.map);
+      this.markDirty();
     }
 
     applyPreset(name) {
@@ -263,8 +335,10 @@
       if (!preset) return false;
       this.map = Object.assign({}, preset.map);
       this.preset = name;
+      this.dirty = false;
       U.store.set('midiMap', this.map);
       U.store.set('midiPreset', name);
+      U.store.set('midiDirty', false);
       return true;
     }
 
@@ -275,8 +349,27 @@
     clearAll() {
       this.map = {};
       this.preset = '';
+      this.dirty = false;
       U.store.set('midiMap', this.map);
       U.store.set('midiPreset', '');
+      U.store.set('midiDirty', false);
+    }
+
+    /* -------------------------------------------------------------- trace */
+
+    // Writes one line per distinct press to tdj-log.txt, so a controller that
+    // does not behave can be read back from the log on that machine, without a
+    // developer console. Repeated values from one control are collapsed.
+    trace(input, channel, base, value, action) {
+      if (!this.traceOn || this.traceCount > 600) return;
+      const now = performance.now();
+      const id = (input.name || 'device') + '|' + channel + '|' + base + '|' + value;
+      if (now - (this.traceSeen.get(id) || -1e9) < 150) return;
+      this.traceSeen.set(id, now);
+      this.traceCount++;
+      const line = 'MIDI ' + (input.name || 'device') + '  ch' + channel + '  ' + base + '  v=' + value +
+        (action === 'learn' ? '  (learn)' : action ? '  → ' + action : '  → NO BINDING');
+      this.logLine(line);
     }
 
     /* ------------------------------------------------------- LED feedback */
@@ -315,7 +408,7 @@
     },
     mixtrackgo: {
       label: 'Numark Mixtrack Go',
-      match: /mixtrack\s*go/i,
+      match: /mixtrack|numark/i,
       map: MIXTRACK_GO,
     },
   };
@@ -323,10 +416,19 @@
   // Actions whose CC value is a direction. The sign flips controls that report
   // 127 for "turned left" (the Go's jogs).
   MIDI.RELATIVE = {
-    'app:browse': 1,
-    'deck:A:jog': -1,
-    'deck:B:jog': -1,
+    'app:browse': -1,
+    'deck:A:jog': 1,
+    'deck:B:jog': 1,
   };
+
+  // Jog wheels and encoders send a step, not a position. Controllers use one of
+  // two conventions: 1/127, or two's complement (1..63 forward, 65..127 back).
+  // Reading both means a wheel that only turned one way now turns both.
+  function signedStep(v) {
+    if (v === 0) return 0;
+    if (v > 64) return v - 128;
+    return v;
+  }
 
   // Actions whose knob/pot sits at 64 in the neutral position.
   MIDI.CENTERED = {

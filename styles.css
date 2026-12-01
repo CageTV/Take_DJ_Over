@@ -62,9 +62,14 @@ button { cursor: pointer; }
   grid-template-rows: 54px minmax(380px, 1.35fr) minmax(200px, 1fr);
   gap: 8px;
   padding: 8px;
-  height: 100vh;
-  min-height: 100vh;
-  max-width: 2200px;
+  /* --ui-zoom shrinks the whole console on a short screen (App.applyUiZoom).
+     Width and height are divided by it, so the scaled box still fills the window. */
+  --ui-zoom: 1;
+  zoom: var(--ui-zoom);
+  width: calc(100% / var(--ui-zoom));
+  height: calc(100vh / var(--ui-zoom));
+  min-height: 0;
+  max-width: calc(2200px / var(--ui-zoom));
   margin: 0 auto;
   overflow: auto;
 }

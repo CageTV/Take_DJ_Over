@@ -319,6 +319,9 @@
       this.midiTargets[p + 'play'] = press(() => deck.toggle());
       this.midiTargets[p + 'cue'] = press(() => this.cuePressed(deck));
       this.midiTargets[p + 'sync'] = press(() => deck.syncTo(this.other(deck)));
+      this.midiTargets[p + 'padmode'] = press(() => this.toggleMidiPadBank(deck));
+      this.midiTargets[p + 'restart'] = press(() => this.restartFromCue(deck));
+      this.midiTargets[p + 'cuego'] = press(() => { if (deck.loaded) deck.seek(deck.cuePoint); });
       this.midiTargets[p + 'pfl'] = press(() => this.togglePfl(deck));
       this.midiTargets[p + 'loadsel'] = press(() => this.loadSelected(deck.id));
       for (let i = 0; i < 8; i++) {
@@ -330,6 +333,27 @@
         if (deck.playing) deck.bend(step > 0 ? 1 : -1);
         else deck.seekBeats(step * 0.05);
       };
+    }
+
+    // The Go has four pads and a MODE button: MODE flips them between hot cues
+    // 1-4 and 5-8, which is the job its pad-mode button exists for.
+    toggleMidiPadBank(deck) {
+      const bank = deck.midiPadBank ? 0 : 1;
+      deck.midiPadBank = bank;
+      const ch = deck.id === 'A' ? 5 : 6;
+      for (let i = 0; i < 4; i++) {
+        this.midi.map['ch' + ch + ':note:' + (20 + i)] = 'deck:' + deck.id + ':hotcue:' + (bank * 4 + i);
+        this.midi.map['ch' + ch + ':note:' + (28 + i)] = 'deck:' + deck.id + ':hotcueclear:' + (bank * 4 + i);
+      }
+      U.store.set('midiMap', this.midi.map);
+      U.toast('Deck ' + deck.id + ' pads → hot cues ' + (bank * 4 + 1) + '–' + (bank * 4 + 4), 'ok');
+    }
+
+    // PLAY + SHIFT on the Go: back to the cue point and run.
+    restartFromCue(deck) {
+      if (!deck.loaded) return;
+      deck.seek(deck.cuePoint);
+      if (!deck.playing) deck.toggle();
     }
 
     togglePfl(deck) {
@@ -556,6 +580,13 @@
       this.midiTargets['app:load'] = () => this.loadSelected(this.activeDeck);
       this.midiTargets['app:load:A'] = () => this.loadSelected('A');
       this.midiTargets['app:load:B'] = () => this.loadSelected('B');
+      // FADE FX on the mixer toggles the active deck's effect unit.
+      this.midiTargets['app:fadefx'] = (v) => {
+        if (v <= 0.5) return;
+        const deck = this.decks[this.activeDeck];
+        const btn = deck && deck.view.el.querySelector('[data-act="fxon"]');
+        if (btn) btn.click();
+      };
 
       this.masterMeter = new DJ.Meter(document.getElementById('master-meter'), [this.engine.masterL, this.engine.masterR]);
 
@@ -569,9 +600,75 @@
         this.openMidi();
       });
       document.getElementById('btn-help').addEventListener('click', () => this.openHelp());
+      this.bindUiZoom();
       document.getElementById('modal-close').addEventListener('click', () => this.closeModal());
       document.getElementById('modal').addEventListener('click', (e) => {
         if (e.target.id === 'modal') this.closeModal();
+      });
+    }
+
+    /* --------------------------------------------------------------- size */
+
+    // The console is a fixed-height grid, so on a short screen a deck scrolls
+    // inside its own box. FIT measures the real content and picks the largest
+    // zoom that keeps every control on screen; the button also steps down to
+    // fixed sizes for anyone who prefers to choose.
+    bindUiZoom() {
+      const btn = document.getElementById('btn-ui');
+      if (!btn) return;
+      btn.addEventListener('click', () => {
+        const order = ['fit', 1, 0.9, 0.8, 0.75];
+        const at = order.indexOf(this.uiZoomMode);
+        this.uiZoomMode = order[(at + 1) % order.length];
+        U.store.set('uiZoom', this.uiZoomMode);
+        this.applyUiZoom();
+      });
+      this.uiZoomMode = U.store.get('uiZoom', 'fit');
+      // One measure here so the console is sized before its first paint, then the
+      // window resize listener is the only trigger.
+      this.applyUiZoom();
+      // That is the whole automatic side of FIT: one measurement now, then the
+      // window resize listener further down. A ResizeObserver and a one second
+      // polling loop used to re-run the same fit twice more - both are gone.
+    }
+
+    uiOverflows() {
+      const app = document.getElementById('app');
+      const parts = [app].concat(U.$$('.deck-body, .strip-body, .mixer-top, .sampler-grid'));
+      return parts.some(
+        (el) => el && (el.scrollHeight > el.clientHeight + 1 || el.scrollWidth > el.clientWidth + 1)
+      );
+    }
+
+    applyUiZoom() {
+      const app = document.getElementById('app');
+      if (!app) return;
+      const mode = this.uiZoomMode || 'fit';
+      let zoom = 1;
+      if (mode === 'fit') {
+        app.style.setProperty('--ui-zoom', '1');
+        if (this.uiOverflows()) {
+          for (let z = 0.98; z >= 0.7; z -= 0.02) {
+            app.style.setProperty('--ui-zoom', z.toFixed(2));
+            zoom = z;
+            if (!this.uiOverflows()) break;
+          }
+        }
+      } else {
+        zoom = Number(mode) || 1;
+        app.style.setProperty('--ui-zoom', String(zoom));
+      }
+      const btn = document.getElementById('btn-ui');
+      if (btn) btn.textContent = 'UI ' + (mode === 'fit' ? 'FIT ' : '') + Math.round(zoom * 100) + '%';
+      requestAnimationFrame(() => {
+        ['A', 'B'].forEach((id) => {
+          const deck = this.decks[id];
+          if (!deck || !deck.ui) return;
+          deck.ui.waveOverview.resize();
+          deck.ui.waveZoom.resize();
+          if (deck.ui.meter) deck.ui.meter.resize();
+        });
+        if (this.masterMeter) this.masterMeter.resize();
       });
     }
 
@@ -1191,12 +1288,18 @@
           (midi.feedback ? 'ON' : 'OFF') + '</button>' +
           '<button class="chip" id="midi-preset-go">MIXTRACK GO</button>' +
           '<button class="chip" id="midi-defaults">GENERIC 8-PAD</button>' +
+          '<button class="chip' + (midi.traceOn ? ' on' : '') + '" id="midi-trace">TRACE ' +
+          (midi.traceOn ? 'ON' : 'OFF') + '</button>' +
           '<button class="chip" id="midi-clear">CLEAR</button>' +
           '</div>' +
           '<p id="learn-status">' +
           (midi.learnTarget ? 'Waiting for a control → ' + midi.learnTarget.action : 'No control armed.') +
           '</p>' +
           '<div class="midi-map">' + (mapRows || '<p>No bindings yet.</p>') + '</div>' +
+          '<p>Every press is written to <b>tdj-log.txt</b> while TRACE is on, with the channel, ' +
+          'note/CC and the binding it found — so a control that does nothing can be identified from the log. ' +
+          'The Go\'s ACAPELLA, INSTRUMENTAL, SHIFT and jog-touch buttons have no equivalent in this console ' +
+          'and stay unbound; everything else on the unit is mapped.</p>' +
           '<h3>Incoming</h3><div class="midi-log">' + log + '</div>'
       );
 
@@ -1211,6 +1314,12 @@
       on('midi-feedback', () => {
         midi.feedback = !midi.feedback;
         U.store.set('midiFeedback', midi.feedback);
+        this.openMidi();
+      });
+      on('midi-trace', () => {
+        midi.traceOn = !midi.traceOn;
+        midi.traceSeen.clear();
+        U.store.set('midiTrace', midi.traceOn);
         this.openMidi();
       });
       on('midi-preset-go', () => {
@@ -1357,6 +1466,7 @@
       window.addEventListener('resize', () => {
         clearTimeout(resizeTimer);
         resizeTimer = setTimeout(() => {
+          this.applyUiZoom();
           ['A', 'B'].forEach((id) => {
             const deck = this.decks[id];
             if (!deck || !deck.ui) return;
