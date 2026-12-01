@@ -107,10 +107,13 @@
         this.srcGain.connect(this.trim);
       }
 
-      // Vocal isolation between trim and EQ: ACAPELLA keeps the centre channel,
-      // INSTRUMENTAL keeps the sides and cancels the centre. A real stem split
-      // needs a model; mid/side is the one that runs in the browser, and it is
-      // what these two buttons on the controller do.
+      // Vocal split between trim and EQ. A true stem split needs a model, so this
+      // is centre/side work, but each button is tuned to read the right way:
+      //   ACAPELLA      the centre channel on its own, band-limited to the vocal
+      //                 range, so the kick, bass and cymbals around it fall away.
+      //   INSTRUMENTAL  the centre (where a lead vocal sits) cancelled, with the
+      //                 bottom end lifted back out of it so the track keeps its
+      //                 low end instead of going thin and phasey.
       this.stemMode = 'off';
       this.stemDry = ctx.createGain();
       this.stemDry.gain.value = 1;
@@ -120,13 +123,39 @@
       this.stemSide = ctx.createGain();
       this.stemSide.gain.value = 0.5;
       this.stemSideR = ctx.createGain();
-      this.stemSideR.gain.value = -0.5;
-      this.stemMidOut = ctx.createGain();
-      this.stemMidOut.gain.value = 0;
-      this.stemSideOut = ctx.createGain();
-      this.stemSideOut.gain.value = 0;
+      // -1, not -0.5: stemSide already applies its own 0.5 to both inputs, so
+      // anything else here leaves the centre only partly cancelled.
+      this.stemSideR.gain.value = -1;
       this.stemMerge = ctx.createChannelMerger(2);
       this.stemSum = ctx.createGain();
+
+      // ACAPELLA: centre only, band-passed to the vocal range.
+      this.stemAcapHP = ctx.createBiquadFilter();
+      this.stemAcapHP.type = 'highpass';
+      this.stemAcapHP.frequency.value = 170;
+      this.stemAcapHP.Q.value = 0.7;
+      this.stemAcapLP = ctx.createBiquadFilter();
+      this.stemAcapLP.type = 'lowpass';
+      this.stemAcapLP.frequency.value = 7000;
+      this.stemAcapLP.Q.value = 0.7;
+      this.stemAcap = ctx.createGain();
+      this.stemAcap.gain.value = 0;
+
+      // INSTRUMENTAL: sides only, plus the low end taken back out of the centre.
+      this.stemInst = ctx.createGain();
+      this.stemInst.gain.value = 0;
+      // Two stages, so what is put back is really only the bottom end: one
+      // 110 Hz pole would still leak a low vocal into the instrumental.
+      this.stemBassLP = ctx.createBiquadFilter();
+      this.stemBassLP.type = 'lowpass';
+      this.stemBassLP.frequency.value = 110;
+      this.stemBassLP.Q.value = 0.7;
+      this.stemBassLP2 = ctx.createBiquadFilter();
+      this.stemBassLP2.type = 'lowpass';
+      this.stemBassLP2.frequency.value = 110;
+      this.stemBassLP2.Q.value = 0.7;
+      this.stemBass = ctx.createGain();
+      this.stemBass.gain.value = 0;
 
       this.trim.connect(this.stemDry);
       this.stemDry.connect(this.stemSum);
@@ -136,13 +165,19 @@
       this.stemSplit.connect(this.stemSide, 0);
       this.stemSplit.connect(this.stemSideR, 1);
       this.stemSideR.connect(this.stemSide);
-      this.stemMid.connect(this.stemMidOut);
-      this.stemSide.connect(this.stemSideOut);
-      // The isolated part is mono, so it goes to both ears.
-      this.stemMidOut.connect(this.stemMerge, 0, 0);
-      this.stemMidOut.connect(this.stemMerge, 0, 1);
-      this.stemSideOut.connect(this.stemMerge, 0, 0);
-      this.stemSideOut.connect(this.stemMerge, 0, 1);
+
+      this.stemMid.connect(this.stemAcapHP);
+      this.stemAcapHP.connect(this.stemAcapLP);
+      this.stemAcapLP.connect(this.stemAcap);
+      this.stemMid.connect(this.stemBassLP);
+      this.stemBassLP.connect(this.stemBassLP2);
+      this.stemBassLP2.connect(this.stemBass);
+      this.stemSide.connect(this.stemInst);
+      // What comes out of the split is mono, so it goes to both ears.
+      [this.stemAcap, this.stemInst, this.stemBass].forEach((node) => {
+        node.connect(this.stemMerge, 0, 0);
+        node.connect(this.stemMerge, 0, 1);
+      });
       this.stemMerge.connect(this.stemSum);
       this.stemSum.connect(this.eq.low);
       this.eq.low.connect(this.eq.mid);
@@ -152,7 +187,13 @@
       this.filterHP.connect(this.fx.input);
       this.fx.output.connect(this.chGain);
       this.chGain.connect(this.xfGain);
-      this.xfGain.connect(this.engine.masterIn);
+      // PFL assignment: a cued deck leaves the master here so it is heard in the
+      // headphones only - while the cue bus really is leaving somewhere else, as
+      // setCue()/_applyAssign() decide.
+      this.assignGain = ctx.createGain();
+      this.assignGain.gain.value = 1;
+      this.xfGain.connect(this.assignGain);
+      this.assignGain.connect(this.engine.masterIn);
       // PFL/cue is tapped before the channel fader, like a real mixer: a deck that
       // is faded out still plays in the headphones, which is the whole point of
       // cueing the next track before you bring it in.
@@ -635,8 +676,22 @@
 
     setCue(on) {
       this.cueOn = !!on;
-      this.cueSend.gain.setTargetAtTime(on ? 1 : 0, this.engine.ctx.currentTime, 0.02);
+      const t = this.engine.ctx.currentTime;
+      this.cueSend.gain.setTargetAtTime(on ? 1 : 0, t, 0.02);
+      this._applyAssign(t);
       this.app.onDeckState(this);
+    }
+
+    // A cued deck is taken out of the master, so cueing does not double the deck
+    // into the room - it moves it to the headphones. It only leaves the master
+    // when the cue bus has somewhere else to go (its own output, or split cue on
+    // the shared one); with nowhere to go, dropping it would just silence it.
+    _applyAssign(t) {
+      if (!this.assignGain) return;
+      const eng = this.engine;
+      const cueLeaves = !!eng.cueDeviceId || !!eng.splitCue;
+      const g = this.cueOn && cueLeaves ? 0 : 1;
+      this.assignGain.gain.setTargetAtTime(g, t == null ? eng.ctx.currentTime : t, 0.02);
     }
 
     setEQ(band, v) {
@@ -679,8 +734,9 @@
         param.setValueAtTime(to, t + 0.05);
       };
       ramp(this.stemDry.gain, mode === 'off' ? 1 : 0);
-      ramp(this.stemMidOut.gain, mode === 'acapella' ? 1 : 0);
-      ramp(this.stemSideOut.gain, mode === 'instrumental' ? 1 : 0);
+      ramp(this.stemAcap.gain, mode === 'acapella' ? 1 : 0);
+      ramp(this.stemInst.gain, mode === 'instrumental' ? 1 : 0);
+      ramp(this.stemBass.gain, mode === 'instrumental' ? 1 : 0);
       this.app.onDeckState(this);
       return true;
     }
@@ -694,8 +750,8 @@
       this.setStem(next);
       U.toast(
         'Deck ' + this.id + ': ' +
-          (next === 'acapella' ? 'ACAPELLA — centre channel only' :
-            next === 'instrumental' ? 'INSTRUMENTAL — centre cancelled' : 'full track'),
+          (next === 'acapella' ? 'ACAPELLA — vocal band of the centre, music cut' :
+            next === 'instrumental' ? 'INSTRUMENTAL — vocal cancelled, music kept' : 'full track'),
         'ok'
       );
     }
