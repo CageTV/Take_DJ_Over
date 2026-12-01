@@ -133,7 +133,7 @@ check('LED note-off sent to output', !!off, JSON.stringify(sent));
 // Mixtrack Go: the same note on two MIDI channels must stay on two decks.
 fired.length = 0;
 midi.applyPreset('mixtrackgo');
-check('mixtrack go preset installed', Object.keys(midi.map).length === 57, Object.keys(midi.map).length + ' bindings');
+check('mixtrack go preset installed', Object.keys(midi.map).length === 55, Object.keys(midi.map).length + ' bindings');
 
 midi.handle({ data: [0x90, 0, 127] }, midi.inputs[0]);
 midi.handle({ data: [0x91, 0, 127] }, midi.inputs[0]);
@@ -202,10 +202,13 @@ check('jog touch reports press and release per deck',
   fired[2] && fired[2][0] === 'B:jogtouch' && fired[2][1] === 1,
   JSON.stringify(fired));
 
+// The board sends note 6 for something of its own. Binding it to SHIFT+SYNC
+// reset the deck's tempo on every one of those messages, so it stays unbound
+// until the log names the real shift layer.
 fired.length = 0;
 midi.handle({ data: [0x90, 6, 127] }, midi.inputs[0]);
 midi.handle({ data: [0x91, 6, 127] }, midi.inputs[0]);
-check('shift + sync resets each deck\'s tempo', fired[0] && fired[0][0] === 'A:pitchreset' && fired[1] && fired[1][0] === 'B:pitchreset', JSON.stringify(fired));
+check('note 6 does not reset the tempo', fired.length === 0 && midi.map['ch1:note:6'] === undefined, JSON.stringify(fired));
 
 fired.length = 0;
 midi.handle({ data: [0x9f, 73, 127] }, midi.inputs[0]);
@@ -271,7 +274,7 @@ const autoMidi = new goCtx.window.DJ.MIDI({ midiTargets: {}, onMidiChange() {} }
 await autoMidi.ensureAccess();
 check(
   'mixtrack go auto-maps on connect',
-  autoMidi.preset === 'mixtrackgo' && Object.keys(autoMidi.map).length === 57,
+  autoMidi.preset === 'mixtrackgo' && Object.keys(autoMidi.map).length === 55,
   autoMidi.preset + ' / ' + Object.keys(autoMidi.map).length + ' bindings'
 );
 
@@ -282,7 +285,7 @@ autoMidi.access = null;
 await autoMidi.ensureAccess();
 check(
   'an older preset of ours is refreshed on connect',
-  Object.keys(autoMidi.map).length === 57,
+  Object.keys(autoMidi.map).length === 55,
   Object.keys(autoMidi.map).length + ' bindings'
 );
 

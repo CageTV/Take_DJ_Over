@@ -1572,8 +1572,7 @@
           '<ul>' +
           '<li><b>Import</b> audio files (or drop them anywhere) — each track is decoded, analysed for a waveform and tempo, and added to the library.</li>' +
           '<li><b>Load</b> a track to A or B from the library, then hit play. <b>SYNC</b> matches tempo and beat phase to the other deck.</li>' +
-          '<li><b>SHIFT + SYNC</b> on the controller puts that deck back to its own tempo, and <b>double-tapping LOAD A/B</b> ' +
-          'clones the other deck onto this one at its tempo and position — the instant double.</li>' +
+          '<li><b>Double-tapping LOAD A/B</b> clones the other deck onto this one at its tempo and position — the instant double.</li>' +
           '<li><b>Tempo</b>: the pitch fader changes speed like a turntable; a controller fader is read at 14-bit, so fine nudges are possible. <b>KEY</b> turns on master tempo, which shifts pitch back so the key stays put.</li>' +
           '<li><b>Jog</b>: drag the wheel, or touch the controller\'s platter, to grab and scratch the waveform like a record. ' +
           '<b>SHIFT + LOAD B</b> switches vinyl mode; with it off the jog only bends the tempo.</li>' +

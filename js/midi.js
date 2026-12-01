@@ -59,10 +59,11 @@
     'ch5:note:0': 'deck:A:padmode',
     'ch1:note:4': 'deck:A:restart',
     'ch1:note:5': 'deck:A:cuego',
-    // SHIFT + SYNC. The board's shift notes run 4, 5 for PLAY and CUE, so 6 is
-    // where SYNC's shift lands; VirtualDJ maps that combination to pitch_reset.
-    // If the unit never sends it, the binding is simply never used.
-    'ch1:note:6': 'deck:A:pitchreset',
+    // SHIFT + SYNC stays unbound on purpose. The board sends note 6 for something
+    // of its own, and assuming it was the shift layer meant every one of those
+    // messages reset that deck's tempo mid-mix. Unbound buttons are written to
+    // tdj-log.txt, so the real bytes can be read off the machine and bound here.
+    // (VirtualDJ maps SHIFT+SYNC to pitch_reset; the action exists for that day.)
     'ch5:note:20': 'deck:A:hotcue:0',
     'ch5:note:21': 'deck:A:hotcue:1',
     'ch5:note:22': 'deck:A:hotcue:2',
@@ -87,7 +88,6 @@
     'ch6:note:0': 'deck:B:padmode',
     'ch2:note:4': 'deck:B:restart',
     'ch2:note:5': 'deck:B:cuego',
-    'ch2:note:6': 'deck:B:pitchreset',
     'ch6:note:20': 'deck:B:hotcue:0',
     'ch6:note:21': 'deck:B:hotcue:1',
     'ch6:note:22': 'deck:B:hotcue:2',
@@ -416,7 +416,12 @@
     // does not behave can be read back from the log on that machine, without a
     // developer console. Repeated values from one control are collapsed.
     trace(input, channel, base, value, action) {
-      if (!this.traceOn || this.traceCount > 600) return;
+      // An unbound button is always written to the log: that is how an unmapped
+      // shift layer gets identified on a machine nobody can sit in front of.
+      // Continuous controls still only go in with TRACE on, so a spinning jog
+      // wheel cannot fill the file.
+      const orphan = !action && base.indexOf('note:') === 0;
+      if ((!this.traceOn && !orphan) || this.traceCount > 600) return;
       const now = performance.now();
       const id = (input.name || 'device') + '|' + channel + '|' + base + '|' + value;
       if (now - (this.traceSeen.get(id) || -1e9) < 150) return;
