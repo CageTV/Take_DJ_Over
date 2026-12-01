@@ -69,6 +69,7 @@ const app = {
     'app:browse': (v) => fired.push(['browse', v]),
     'app:cuelevel': (v) => fired.push(['cuelevel', v]),
     'app:vinyl': (v) => { if (v > 0.5) fired.push(['vinyl', v]); },
+    'app:filterlow': (v) => { if (v > 0.5) fired.push(['filterlow', v]); },
     'deck:A:jogtouch': (v) => fired.push(['A:jogtouch', v]),
     'deck:A:pitchreset': (v) => { if (v > 0.5) fired.push(['A:pitchreset', v]); },
     'deck:B:pitchreset': (v) => { if (v > 0.5) fired.push(['B:pitchreset', v]); },
@@ -133,7 +134,11 @@ check('LED note-off sent to output', !!off, JSON.stringify(sent));
 // Mixtrack Go: the same note on two MIDI channels must stay on two decks.
 fired.length = 0;
 midi.applyPreset('mixtrackgo');
-check('mixtrack go preset installed', Object.keys(midi.map).length === 55, Object.keys(midi.map).length + ' bindings');
+check('mixtrack go preset installed', Object.keys(midi.map).length === 56, Object.keys(midi.map).length + ' bindings');
+fired.length = 0;
+midi.handle({ data: [0x9f, 72, 127] }, midi.inputs[0]);
+check('shift + load A flips the filter/low knob', fired[0] && fired[0][0] === 'filterlow', JSON.stringify(fired[0]));
+fired.length = 0;
 
 midi.handle({ data: [0x90, 0, 127] }, midi.inputs[0]);
 midi.handle({ data: [0x91, 0, 127] }, midi.inputs[0]);
@@ -274,7 +279,7 @@ const autoMidi = new goCtx.window.DJ.MIDI({ midiTargets: {}, onMidiChange() {} }
 await autoMidi.ensureAccess();
 check(
   'mixtrack go auto-maps on connect',
-  autoMidi.preset === 'mixtrackgo' && Object.keys(autoMidi.map).length === 55,
+  autoMidi.preset === 'mixtrackgo' && Object.keys(autoMidi.map).length === 56,
   autoMidi.preset + ' / ' + Object.keys(autoMidi.map).length + ' bindings'
 );
 
@@ -285,7 +290,7 @@ autoMidi.access = null;
 await autoMidi.ensureAccess();
 check(
   'an older preset of ours is refreshed on connect',
-  Object.keys(autoMidi.map).length === 55,
+  Object.keys(autoMidi.map).length === 56,
   Object.keys(autoMidi.map).length + ' bindings'
 );
 

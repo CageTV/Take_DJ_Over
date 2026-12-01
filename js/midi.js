@@ -111,8 +111,9 @@
     'ch16:cc:12': 'app:cuelevel',
     'ch16:note:70': 'app:fadefx',
     // SHIFT + LOAD B: vinyl/scratch mode on both decks (the Go's own manual).
-    // SHIFT + LOAD A (note 72) is the Filter/EQ-Low switch, which has nothing to
-    // do here: this console has a FILTER knob and a LOW knob on every deck.
+    // SHIFT + LOAD A: the Filter/Low knob's mode on both decks. That one knob is the
+    // only EQ control the board has, so this switch is what lets it reach the bass.
+    'ch16:note:72': 'app:filterlow',
     'ch16:note:73': 'app:vinyl',
   };
 

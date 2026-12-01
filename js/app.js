@@ -28,6 +28,7 @@
       this._outputCount = 0;
       this._splitManual = false;
       this._devTimer = 0;
+      this.filterLowMode = false;
     }
 
     /* ------------------------------------------------------------- boot */
@@ -227,11 +228,43 @@
         return knob;
       };
       const p = 'deck:' + deck.id + ':';
+      // An EQ knob reads out what it is doing: the band name at the detent, then
+      // the dB it is cutting or boosting, and a hard kill at the bottom.
+      const eqFormat = (name) => (v) => {
+        const db = DJ.Deck.eqDb(v);
+        if (!isFinite(db)) return name + ' −∞';
+        const r = Math.round(db);
+        return r === 0 ? name : name + (r > 0 ? ' +' : ' ') + r;
+      };
+      const eqKnob = (band, label, action) =>
+        add(label, { min: 0, max: 1, value: 0.5, default: 0.5, format: eqFormat(label) }, p + action, (v) =>
+          deck.setEQ(band, v)
+        );
       deck.ui.trim = add('TRIM', { min: 0, max: 1, value: 0.85, default: 0.85 }, p + 'trim', (v) => deck.setTrim(v));
       deck.ui.filter = add('FILTER', { min: -1, max: 1, value: 0, default: 0, bipolar: true }, p + 'filter', (v) => deck.setFilter(v));
-      deck.ui.high = add('HIGH', { min: 0, max: 1, value: 0.5, default: 0.5 }, p + 'eqhigh', (v) => deck.setEQ('high', v));
-      deck.ui.mid = add('MID', { min: 0, max: 1, value: 0.5, default: 0.5 }, p + 'eqmid', (v) => deck.setEQ('mid', v));
-      deck.ui.low = add('LOW', { min: 0, max: 1, value: 0.5, default: 0.5 }, p + 'eqlow', (v) => deck.setEQ('low', v));
+      deck.ui.high = eqKnob('high', 'HIGH', 'eqhigh');
+      deck.ui.mid = eqKnob('mid', 'MID', 'eqmid');
+      deck.ui.low = eqKnob('low', 'LOW', 'eqlow');
+      // A double-click is the mixer detent: 0 dB and no kill. A right-click kills
+      // the band, VirtualDJ's own shortcut for the same job.
+      [['high', deck.ui.high], ['mid', deck.ui.mid], ['low', deck.ui.low]].forEach((pair) => {
+        const band = pair[0];
+        const knob = pair[1];
+        knob.el.addEventListener('contextmenu', (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          this.eqKill(deck, band);
+        });
+        knob.el.addEventListener('dblclick', () => {
+          deck.eqKilled = deck.eqKilled || { high: false, mid: false, low: false };
+          deck.eqKilled[band] = false;
+          knob.el.querySelector('.knob').classList.remove('kill');
+          knob.set(0.5);
+        });
+      });
+      // The Go has one knob per deck and it is the FILTER until SHIFT + LOAD 1
+      // switches both decks to Low EQ, so the physical knob goes where it points.
+      this.midiTargets[p + 'filter'] = (v) => this.hardwareKnob(deck, v);
     }
 
     createPitchFader(deck) {
@@ -465,6 +498,49 @@
       deck.fxEnabled = type !== 'NONE';
       deck.fx.setAmount(deck.fxEnabled ? deck.fxAmount : 0);
       this.syncFxButton(deck);
+    }
+
+    /* -------------------------------------------------------------- filter/low */
+
+    // The Mixtrack Go has a single knob per deck, Filter by default; SHIFT + LOAD 1
+    // switches both decks to the LOW EQ band, exactly as its manual describes. The
+    // other two bands have no knob on this board, so they stay on screen — but the
+    // one the hardware can reach now does what the label on the case says.
+    toggleFilterLowMode(force) {
+      const on = force == null ? !this.filterLowMode : !!force;
+      this.filterLowMode = on;
+      const chip = this.knobModeChip;
+      if (chip) {
+        chip.textContent = on ? 'KNOB LOW EQ' : 'KNOB FILTER';
+        chip.classList.toggle('on', on);
+      }
+      ['A', 'B'].forEach((id) => {
+        const deck = this.decks[id];
+        if (!deck || !deck.ui) return;
+        // Whatever the knob is no longer on goes back to neutral, so a filter
+        // sweep cannot be left applied where the hardware can no longer undo it.
+        if (on) deck.ui.filter.set(0);
+      });
+      U.toast(
+        on
+          ? 'Filter/Low knob → LOW EQ: turn left to kill the bass, right to lift it'
+          : 'Filter/Low knob → FILTER: turn left to sweep the top off, right for the opposite',
+        'ok'
+      );
+    }
+
+    // Where a deck's single physical knob is pointing right now.
+    hardwareKnob(deck, v01) {
+      if (!deck.ui) return;
+      if (this.filterLowMode) deck.ui.low.set(v01);
+      else deck.ui.filter.set(v01);
+    }
+
+    eqKill(deck, band) {
+      const on = deck.toggleEqKill(band);
+      const knob = deck.ui && deck.ui[band];
+      if (knob) knob.el.querySelector('.knob').classList.toggle('kill', on);
+      U.report('eq: deck ' + deck.id + ' ' + band + ' ' + (on ? 'killed' : 'restored'));
     }
 
     // PLAY + SHIFT on the Go: back to the cue point and run.
@@ -752,6 +828,7 @@
         '<div class="xf-row"><div style="flex:1" data-ref="xfader"></div></div>' +
         '<div class="xf-curve"><span>CURVE</span>' +
         '<select data-ref="curve"><option value="smooth">SMOOTH</option><option value="linear">LINEAR</option><option value="sharp">SHARP</option></select>' +
+        '<button class="chip" data-act="knobmode" title="What each deck FILTER/LOW knob does — SHIFT + LOAD 1 on the controller flips it too">KNOB FILTER</button>' +
         '<button class="chip" data-act="automix">AUTO MIX</button></div>' +
         '</div>';
 
@@ -793,6 +870,8 @@
         this.applyCrossfader();
       });
       mixer.querySelector('[data-act="automix"]').addEventListener('click', () => this.autoMix());
+      this.knobModeChip = mixer.querySelector('[data-act="knobmode"]');
+      this.knobModeChip.addEventListener('click', () => this.toggleFilterLowMode());
     }
 
     buildTopbar() {
@@ -816,6 +895,11 @@
       this.midiTargets['app:vinyl'] = (v) => {
         if (v <= 0.5) return;
         this.toggleVinyl();
+      };
+      // SHIFT + LOAD A: the Filter/Low knob's mode on both decks.
+      this.midiTargets['app:filterlow'] = (v) => {
+        if (v <= 0.5) return;
+        this.toggleFilterLowMode();
       };
       // FADE FX on the mixer toggles the active deck's effect unit.
       this.midiTargets['app:fadefx'] = (v) => {
@@ -1683,6 +1767,10 @@
           '<li><b>Jog</b>: drag the wheel, or touch the controller\'s platter, to grab and scratch the waveform like a record. ' +
           '<b>SHIFT + LOAD B</b> switches vinyl mode; with it off the jog only bends the tempo.</li>' +
           '<li><b>Loops</b> are beat-length and quantised to the grid. <b>IN</b>/<b>OUT</b> set a manual loop.</li>' +
+          '<li><b>EQ</b>: LOW, MID and HIGH on every deck, from a hard kill at the far left to +12 dB at the far right, ' +
+          '0 dB at 12 o\'clock. Double-click a band to reset it, right-click to kill it and again to bring it back. ' +
+          'The controller has one Filter/Low knob per deck: <b>SHIFT + LOAD 1</b>, or the KNOB chip by the crossfader, switches it ' +
+          'between the filter and the bass.</li>' +
           '<li><b>Recording</b> captures the master output (post-limiter) and saves a 16-bit WAV.</li>' +
           '<li><b>MIDI</b>: a Numark Mixtrack Go maps itself as soon as it is plugged in. For any other controller, open the MIDI panel, switch on LEARN, then click a knob, fader, pad or transport button and move that control on your device.</li>' +
           '<li><b>Pad pages</b>: the four pads on the controller follow a page you pick with its <b>MODE</b> button — ' +

@@ -4,6 +4,17 @@
   const DJ = window.DJ;
   const U = DJ.util;
 
+  // A DJ EQ is played as a hard kill at the far left, flat at the centre detent
+  // and a modest boost at the far right. -60 dB is silence in practice, +12 dB is
+  // the range a club mixer offers, and the master limiter catches the sum of both
+  // decks boosting at once.
+  function eqDbFor(v) {
+    v = U.clamp(v, 0, 1);
+    if (v < 0.01) return -Infinity;
+    if (v < 0.5) return -60 * Math.pow((0.5 - v) / 0.5, 2);
+    return 12 * Math.pow((v - 0.5) / 0.5, 2);
+  }
+
   DJ.PAD_COLORS = ['#23d5ee', '#7c8cff', '#f45fb0', '#f5b843', '#35d39b', '#4ea8ff', '#ff7a6b', '#c084fc'];
 
   class Deck {
@@ -52,13 +63,15 @@
         mid: ctx.createBiquadFilter(),
         low: ctx.createBiquadFilter(),
       };
+      // VirtualDJ's 3-band defaults: bass shelf at 200 Hz, presence at 1.5 kHz and
+      // the treble shelf at 6.5 kHz.
       this.eq.high.type = 'highshelf';
-      this.eq.high.frequency.value = 3200;
+      this.eq.high.frequency.value = 6500;
       this.eq.mid.type = 'peaking';
-      this.eq.mid.frequency.value = 1000;
+      this.eq.mid.frequency.value = 1500;
       this.eq.mid.Q.value = 0.9;
       this.eq.low.type = 'lowshelf';
-      this.eq.low.frequency.value = 220;
+      this.eq.low.frequency.value = 200;
 
       this.filterLP = ctx.createBiquadFilter();
       this.filterLP.type = 'lowpass';
@@ -694,14 +707,34 @@
       this.assignGain.gain.setTargetAtTime(g, t == null ? eng.ctx.currentTime : t, 0.02);
     }
 
+    // Knob position -> band gain. The centre detent is 0 dB, the far left kills
+    // the band. A killed band stays dead whatever the knob says, as on a mixer.
     setEQ(band, v) {
       const node = this.eq[band];
       if (!node) return;
       v = U.clamp(v, 0, 1);
-      const db = v < 0.5 ? (v - 0.5) * 120 : (v - 0.5) * 12;
-      node.gain.setTargetAtTime(U.dbToGain(db), this.engine.ctx.currentTime, 0.02);
       this.eqValues = this.eqValues || { high: 0.5, mid: 0.5, low: 0.5 };
+      this.eqKilled = this.eqKilled || { high: false, mid: false, low: false };
+      this.eqDb = this.eqDb || { high: 0, mid: 0, low: 0 };
       this.eqValues[band] = v;
+      this.eqDb[band] = this.eqKilled[band] ? -Infinity : eqDbFor(v);
+      const gain = this.eqDb[band] === -Infinity ? 0 : U.dbToGain(this.eqDb[band]);
+      node.gain.setTargetAtTime(gain, this.engine.ctx.currentTime, 0.02);
+    }
+
+    // Right-clicking a band kills it; the same click brings it back. Its knob
+    // position is kept, so restoring it returns the exact cut or boost.
+    toggleEqKill(band) {
+      if (!this.eq[band]) return false;
+      this.eqKilled = this.eqKilled || { high: false, mid: false, low: false };
+      this.eqKilled[band] = !this.eqKilled[band];
+      const at = (this.eqValues && this.eqValues[band]) || 0.5;
+      this.setEQ(band, at);
+      U.toast(
+        'Deck ' + this.id + ' ' + band.toUpperCase() + ' EQ ' + (this.eqKilled[band] ? 'killed' : 'back'),
+        'ok'
+      );
+      return this.eqKilled[band];
     }
 
     setFilter(v) {
@@ -857,5 +890,6 @@
     }
   }
 
+  Deck.eqDb = eqDbFor;
   DJ.Deck = Deck;
 })();
