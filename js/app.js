@@ -9,7 +9,17 @@
   // equivalent here beyond the ACAPELLA / INSTRUMENTAL buttons.
   const PAD_MODES = ['hotcue', 'loop', 'fx', 'sampler'];
   const PAD_MODE_LABEL = { hotcue: 'HOT CUES', loop: 'LOOPS', fx: 'FX', sampler: 'SAMPLER' };
-  const PAD_LOOPS = [1, 2, 4, 8];
+  // Loops GO: three banks of four auto-loop sizes, the same 1/8-to-64-beat span
+  // the Go's manual gives the page. Each bank starts where the one before it ends,
+  // so stepping the bank moves a pad by one size rather than jumping the range.
+  const LOOP_BANKS = [
+    { name: 'SMALL', sizes: [0.125, 0.25, 0.5, 1] },
+    { name: 'NORMAL', sizes: [1, 2, 4, 8] },
+    { name: 'LARGE', sizes: [8, 16, 32, 64] },
+  ];
+  const LOOP_BANK_DEFAULT = 1;
+  const loopLabel = (beats) =>
+    beats === 0.125 ? '1/8' : beats === 0.25 ? '1/4' : beats === 0.5 ? '1/2' : String(beats);
   const PAD_FX = ['DELAY', 'REVERB', 'FLANGER', 'PHASER'];
   // The Go's FADE FX button arms these: the deck the crossfader is leaving takes
   // the effect, deeper the further the fader has gone from it.
@@ -352,6 +362,14 @@
         );
         btn.addEventListener('click', (e) => {
           e.stopPropagation();
+          if (deck.padMode === 'loop') {
+            if (i < 4) deck.loopBeats(LOOP_BANKS[deck.loopBank == null ? LOOP_BANK_DEFAULT : deck.loopBank].sizes[i]);
+            else if (i < 7) this.setLoopBank(deck, i - 4);
+            else deck.exitLoop();
+            btn.classList.add('hit');
+            setTimeout(() => btn.classList.remove('hit'), 110);
+            return;
+          }
           if (e.shiftKey) deck.clearHotcue(i);
           else {
             deck.triggerHotcue(i);
@@ -384,8 +402,12 @@
         if (v > 0.5) this.pressPadMode(deck);
       };
       // The pads re-bind with the page they are showing.
+      deck.loopBank = deck.loopBank == null ? LOOP_BANK_DEFAULT : deck.loopBank;
+      for (let i = 0; i < LOOP_BANKS.length; i++) {
+        this.midiTargets[p + 'loopbank:' + i] = press(() => this.setLoopBank(deck, i));
+      }
       for (let i = 0; i < 4; i++) {
-        this.midiTargets[p + 'looppad:' + i] = press(() => deck.loopBeats(PAD_LOOPS[i]));
+        this.midiTargets[p + 'looppad:' + i] = press(() => deck.loopBeats(LOOP_BANKS[deck.loopBank].sizes[i]));
         this.midiTargets[p + 'fxpad:' + i] = press(() => this.togglePadFx(deck, PAD_FX[i]));
         this.midiTargets[p + 'samplepad:' + i] = press(() => this.sampler && this.sampler.togglePad(i));
         this.midiTargets[p + 'samplestop:' + i] = press(() => this.sampler && this.sampler.stopPad(i, 0.04));
@@ -469,7 +491,8 @@
         const shift = 'ch' + ch + ':note:' + (28 + i);
         if (mode === 'loop') {
           this.midi.map[pad] = p + 'looppad:' + i;
-          this.midi.map[shift] = p + 'loopexit';
+          // SHIFT + pad 1/2/3 picks the Loop Size Bank; the fourth leaves the loop.
+          this.midi.map[shift] = i < LOOP_BANKS.length ? p + 'loopbank:' + i : p + 'loopexit';
         } else if (mode === 'fx') {
           this.midi.map[pad] = p + 'fxpad:' + i;
           this.midi.map[shift] = p + 'fxoff';
@@ -492,6 +515,16 @@
       const bank = deck.midiPadBank || 0;
       el.textContent = mode === 'hotcue' ? 'CUES ' + (bank * 4 + 1) + '-' + (bank * 4 + 4) : PAD_MODE_LABEL[mode];
       el.classList.toggle('on', mode !== 'hotcue');
+    }
+
+    /* Loops GO: the three banks the Go's manual describes. The bank chip under
+       the deck and SHIFT + pads 1-3 on the board both land here, so the four pads
+       always fire the sizes the pad grid is showing. */
+    setLoopBank(deck, i) {
+      deck.loopBank = ((i % LOOP_BANKS.length) + LOOP_BANKS.length) % LOOP_BANKS.length;
+      this.configureMidiPads(deck);
+      const b = LOOP_BANKS[deck.loopBank];
+      U.toast('Deck ' + deck.id + ' loops → ' + b.name + ' · ' + b.sizes.map(loopLabel).join(' '), 'ok');
     }
 
     togglePadFx(deck, type) {
@@ -1531,7 +1564,10 @@
           const beats = parseFloat(b.dataset.loop);
           b.classList.toggle('on', deck.loop.active && deck.loop.beats > 0 && Math.abs(deck.loop.beats - beats) < 0.02);
         });
-        const sig = deck.hotcues.map((h) => (h == null ? '-' : h.toFixed(2))).join('|');
+        const sig = (deck.padMode || 'hotcue') + ':' +
+          (deck.loopBank == null ? LOOP_BANK_DEFAULT : deck.loopBank) + ':' +
+          (deck.loop.active ? (deck.loop.beats || 0).toFixed(2) : '-') + ':' +
+          deck.hotcues.map((h) => (h == null ? '-' : h.toFixed(2))).join('|');
         if (sig !== deck._padSig) {
           deck._padSig = sig;
           this.renderPads(deck);
@@ -1551,7 +1587,34 @@
     }
 
     renderPads(deck) {
+      const mode = deck.padMode || 'hotcue';
+      const bankIdx = deck.loopBank == null ? LOOP_BANK_DEFAULT : deck.loopBank;
+      const bank = LOOP_BANKS[bankIdx];
       deck.view.pads.forEach((btn, i) => {
+        const idx = btn.querySelector('.pad-i');
+        // Loops GO: the pads carry the bank's four sizes, and the lower row is the
+        // page's own bank selector and EXIT, like the arrows on VirtualDJ's skin.
+        if (mode === 'loop') {
+          if (i < 4) {
+            const beats = bank.sizes[i];
+            idx.textContent = i + 1;
+            btn.classList.toggle('set', deck.loop.active && Math.abs((deck.loop.beats || 0) - beats) < 0.02);
+            btn.querySelector('.pad-t').textContent = loopLabel(beats);
+            btn.title = 'Loop ' + loopLabel(beats) + ' beats — ' + bank.name + ' bank';
+          } else if (i < 7) {
+            idx.textContent = '';
+            btn.classList.toggle('set', bankIdx === i - 4);
+            btn.querySelector('.pad-t').textContent = LOOP_BANKS[i - 4].name;
+            btn.title = LOOP_BANKS[i - 4].name + ' bank — ' + LOOP_BANKS[i - 4].sizes.map(loopLabel).join(' / ') + ' beats';
+          } else {
+            idx.textContent = '';
+            btn.classList.toggle('set', deck.loop.active);
+            btn.querySelector('.pad-t').textContent = 'EXIT';
+            btn.title = 'Leave the loop';
+          }
+          return;
+        }
+        idx.textContent = i + 1;
         const t = deck.hotcues[i];
         const set = t != null;
         btn.classList.toggle('set', set);
@@ -1866,7 +1929,8 @@
           '<li><b>Recording</b> captures the master output (post-limiter) and saves a 16-bit WAV.</li>' +
           '<li><b>MIDI</b>: a Numark Mixtrack Go maps itself as soon as it is plugged in. For any other controller, open the MIDI panel, switch on LEARN, then click a knob, fader, pad or transport button and move that control on your device.</li>' +
           '<li><b>Pad pages</b>: the four pads on the controller follow a page you pick with its <b>MODE</b> button — ' +
-          'HOT CUES (shift clears the cue), LOOPS 1/2/4/8 (shift exits), FX DELAY/REVERB/FLANGER/PHASER (shift kills the FX) ' +
+          'HOT CUES (shift clears the cue), LOOPS GO — the manual\'s three banks, SMALL 1/8–1, NORMAL 1–8 and LARGE 8–64 beats, ' +
+          'SHIFT + pad 1/2/3 picking the bank, SHIFT + pad 4 leaving the loop — FX DELAY/REVERB/FLANGER/PHASER (shift kills the FX) ' +
           'and SAMPLER (shift stops that pad). Double-tap MODE on hot cues to reach hot cues 5–8. The <b>PADS</b> button on each deck shows and changes the page.</li>' +
           '<li><b>Remix pads</b> take any audio file or a track dragged from the library. A click fires a pad, a second click stops it, ' +
           '<b>LOOP</b> keeps it running, <b>LAYER</b> lets pads stack (off = one pad at a time) and <b>STOP</b> clears them all.</li>' +
