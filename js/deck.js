@@ -360,13 +360,15 @@
     /* -------------------------------------------------------------- tempo */
 
     setRate(rate, silent) {
-      if (!this.buffer) {
-        this.rate = rate;
-        return;
-      }
       rate = U.clamp(rate, 0.25, 4);
-      const pos = this.position;
+      // The tempo has to be recorded even with no track loaded: the render loop
+      // draws the pitch fader from pitchPct, so anything that skipped this line
+      // had its fader pulled back to 0 % on the next frame — an empty deck
+      // dragged the fader out from under the mouse and the controller.
       this.rate = rate;
+      this.pitchPct = (rate - 1) * 100;
+      if (!this.buffer) return;
+      const pos = this.position;
       this.segRate = rate;
       this.segPos = pos;
       this.segTime = this.engine.ctx.currentTime;
