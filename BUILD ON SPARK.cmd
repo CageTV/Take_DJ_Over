@@ -1,21 +1,50 @@
 @echo off
 setlocal
-title Take DJ Over - build portable package (runs on this machine)
-cd /d "%~dp0"
+title Take DJ Over - build portable package (SPARK only)
+pushd "%~dp0"
 
-set "SRC=C:\Program Files\nodejs\node.exe"
-set "OUT=C:\TataShare"
+rem ---------------------------------------------------------------------------
+rem  SPARK ONLY. This script stages a working copy beside itself and writes the
+rem  zip into %OUT%, so a build must never land on the desktop PC. It refuses to
+rem  run unless it is on SPARK or was started from the SPARK share, and refuses
+rem  again if that share cannot be reached.
+rem ---------------------------------------------------------------------------
+set "OUT=\\SPARK\c$\TataShare"
 set "PKG=dist\Take DJ Over"
+set "SRC=C:\Program Files\nodejs\node.exe"
 
-echo ==================================================
-echo  Take DJ Over portable build - every step runs on this PC
-echo ==================================================
+set "HERE=%~dp0"
+set "HEAD=%HERE:~0,8%"
+if /i "%HEAD%"=="\\SPARK\" goto :allowed
+if /i "%COMPUTERNAME%"=="SPARK" goto :allowed
 echo.
+echo  [X] REFUSING TO BUILD - this machine is not SPARK
+echo      A build writes %OUT% and stages a working copy beside this script.
+echo      Run it on SPARK, or from \\SPARK\c$\Projects\T-DJ.
+echo      Machine: "%COMPUTERNAME%"    Script: %HERE%
+echo.
+goto :fail
+:allowed
 
-if not exist "%SRC%" (
-  echo [X] Node not found at "%SRC%"
+if not exist "%OUT%" (
+  echo [X] SPARK is not reachable at %OUT%
   goto :fail
 )
+if not exist "%SRC%" if exist "runtime\node.exe" set "SRC=%CD%\runtime\node.exe"
+if not exist "%SRC%" (
+  echo [X] no Node runtime: "%SRC%" and runtime\node.exe are both missing
+  goto :fail
+)
+if not exist "runtime\ffmpeg.exe" (
+  echo [X] runtime\ffmpeg.exe is missing - the converter cannot be bundled
+  goto :fail
+)
+
+echo ==================================================
+echo  Take DJ Over portable build - SPARK only
+echo  zip lands in %OUT%
+echo ==================================================
+echo.
 
 echo [1/9] staging %PKG%
 if exist "dist" rmdir /s /q "dist"
@@ -25,15 +54,15 @@ if not exist "%PKG%\media" mkdir "%PKG%\media"
 
 echo [2/9] copying app files
 for %%f in (index.html styles.css launch.mjs serve.mjs favicon.ico "Take DJ Over.vbs" "Take DJ Over with console.cmd" "README - start here.txt") do (
-  copy /y "%%~f" "%PKG%" >nul || goto :fail
+  copy /y "%%~f" "%PKG%" || goto :fail
 )
-xcopy /e /i /y /q js "%PKG%\js" >nul || goto :fail
-xcopy /e /i /y /q media "%PKG%\media" >nul || goto :fail
-xcopy /e /i /y /q tools "%PKG%\tools" >nul || goto :fail
+xcopy /e /i /y /q js "%PKG%\js" || goto :fail
+xcopy /e /i /y /q media "%PKG%\media" || goto :fail
+xcopy /e /i /y /q tools "%PKG%\tools" || goto :fail
 
 echo [3/9] bundling the Node runtime + ffmpeg converter
-copy /y "%SRC%" "%PKG%\runtime\node.exe" >nul || goto :fail
-copy /y "runtime\ffmpeg.exe" "%PKG%\runtime\ffmpeg.exe" >nul || goto :fail
+copy /y "%SRC%" "%PKG%\runtime\node.exe" || goto :fail
+copy /y "runtime\ffmpeg.exe" "%PKG%\runtime\ffmpeg.exe" || goto :fail
 
 echo [4/9] syntax checks
 "%SRC%" --check launch.mjs || goto :fail
@@ -51,7 +80,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "tools\build-smoke.ps1" || g
 
 echo [7/9] zipping to %OUT%
 if not exist "%OUT%" mkdir "%OUT%"
-powershell -NoProfile -Command "Compress-Archive -Path '%PKG%' -DestinationPath '%OUT%\Take DJ Over-portable.zip' -Force" || goto :fail
+powershell -NoProfile -Command "Compress-Archive -Path '%CD%\%PKG%' -DestinationPath '%OUT%\Take DJ Over-portable.zip' -Force" || goto :fail
 
 echo [8/9] checking what landed in the zip
 powershell -NoProfile -ExecutionPolicy Bypass -File "tools\check-zip.ps1" -Zip "%OUT%\Take DJ Over-portable.zip" || goto :fail
@@ -67,7 +96,7 @@ echo.
 echo ==================================================
 echo  BUILD OK -^> %OUT%\Take DJ Over-portable.zip
 echo ==================================================
-pause
+popd
 exit /b 0
 
 :fail
@@ -76,5 +105,5 @@ echo ==================================================
 echo  BUILD FAILED - read the first error above
 echo  (dist\ is kept on failure so you can look inside)
 echo ==================================================
-pause
-exit /b 1
+popd
+exit /b 1
