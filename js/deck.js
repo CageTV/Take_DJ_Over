@@ -1,0 +1,712 @@
+/* A single deck: transport, tempo/keylock, loops, hot cues, EQ, filter and FX. */
+(function () {
+  'use strict';
+  const DJ = window.DJ;
+  const U = DJ.util;
+
+  DJ.PAD_COLORS = ['#23d5ee', '#7c8cff', '#f45fb0', '#f5b843', '#35d39b', '#4ea8ff', '#ff7a6b', '#c084fc'];
+
+  class Deck {
+    constructor(app, id) {
+      this.app = app;
+      this.id = id;
+      this.engine = app.engine;
+      this.track = null;
+      this.buffer = null;
+      this.duration = 0;
+      this.bpm = 0;
+      this.firstBeat = 0;
+      this.playing = false;
+      this.rate = 1;
+      this.pitchPct = 0;
+      this.pitchRange = 8;
+      this.keylock = false;
+      this.segPos = 0;
+      this.segTime = 0;
+      this.segRate = 1;
+      this.src = null;
+      this.srcGainNode = null;
+      this.loop = { active: false, start: 0, end: 0, beats: 0 };
+      this.hotcues = new Array(8).fill(null);
+      this.cuePoint = 0;
+      this.savedCue = 0;
+      this.scratching = false;
+      this._taps = [];
+      this._loopIn = null;
+      this._buildNodes();
+    }
+
+    /* ------------------------------------------------------------- graph */
+
+    _buildNodes() {
+      const ctx = this.engine.ctx;
+      this.srcGain = ctx.createGain();
+      this.trim = ctx.createGain();
+      this.trim.gain.value = 1;
+
+      this.eq = {
+        high: ctx.createBiquadFilter(),
+        mid: ctx.createBiquadFilter(),
+        low: ctx.createBiquadFilter(),
+      };
+      this.eq.high.type = 'highshelf';
+      this.eq.high.frequency.value = 3200;
+      this.eq.mid.type = 'peaking';
+      this.eq.mid.frequency.value = 1000;
+      this.eq.mid.Q.value = 0.9;
+      this.eq.low.type = 'lowshelf';
+      this.eq.low.frequency.value = 220;
+
+      this.filterLP = ctx.createBiquadFilter();
+      this.filterLP.type = 'lowpass';
+      this.filterLP.frequency.value = 21000;
+      this.filterLP.Q.value = 0.7;
+
+      this.filterHP = ctx.createBiquadFilter();
+      this.filterHP.type = 'highpass';
+      this.filterHP.frequency.value = 20;
+      this.filterHP.Q.value = 0.7;
+
+      this.fx = new DJ.FXUnit(ctx);
+
+      this.chGain = ctx.createGain();
+      this.chGain.gain.value = 0.8;
+      this.xfGain = ctx.createGain();
+      this.xfGain.gain.value = 1;
+      this.cueSend = ctx.createGain();
+      this.cueSend.gain.value = 0;
+
+      this.meterSplit = ctx.createChannelSplitter(2);
+      this.meterL = ctx.createAnalyser();
+      this.meterR = ctx.createAnalyser();
+      this.meterL.fftSize = 1024;
+      this.meterR.fftSize = 1024;
+
+      // source -> [keylock] -> trim -> EQ -> filter -> FX -> channel -> crossfader
+      if (this.engine.pitchAvailable) {
+        try {
+          this.pitchNode = new AudioWorkletNode(ctx, 'pitch-shift', {
+            numberOfInputs: 1,
+            numberOfOutputs: 1,
+            outputChannelCount: [2],
+            channelCount: 2,
+            channelCountMode: 'explicit',
+          });
+          this.pitchNode.parameters.get('bypass').value = 1;
+          this.srcGain.connect(this.pitchNode);
+          this.pitchNode.connect(this.trim);
+        } catch (err) {
+          console.warn('[deck] keylock node failed:', err && err.message);
+          this.pitchNode = null;
+          this.srcGain.connect(this.trim);
+        }
+      } else {
+        this.srcGain.connect(this.trim);
+      }
+
+      this.trim.connect(this.eq.low);
+      this.eq.low.connect(this.eq.mid);
+      this.eq.mid.connect(this.eq.high);
+      this.eq.high.connect(this.filterLP);
+      this.filterLP.connect(this.filterHP);
+      this.filterHP.connect(this.fx.input);
+      this.fx.output.connect(this.chGain);
+      this.chGain.connect(this.xfGain);
+      this.xfGain.connect(this.engine.masterIn);
+      this.chGain.connect(this.cueSend);
+      this.cueSend.connect(this.engine.cueBus);
+      this.chGain.connect(this.meterSplit);
+      this.meterSplit.connect(this.meterL, 0);
+      this.meterSplit.connect(this.meterR, 1);
+      this.meterL.connect(this.engine.meterSink);
+      this.meterR.connect(this.engine.meterSink);
+    }
+
+    /* ----------------------------------------------------------- loading */
+
+    load(track) {
+      this._retireSource(0.01);
+      this.playing = false;
+      this.scratching = false;
+      this.track = track;
+      this.buffer = track.buffer;
+      this.duration = track.buffer.duration;
+      this.bpm = track.bpm || 0;
+      this.firstBeat = track.firstBeat || 0;
+      this.cuePoint = 0;
+      this.hotcues = new Array(8).fill(null);
+      this.loop = { active: false, start: 0, end: 0, beats: 0 };
+      this._loopIn = null;
+      this.rate = 1;
+      this.pitchPct = 0;
+      this.segPos = 0;
+      this.segTime = this.engine.ctx.currentTime;
+      this._loadState();
+      this.fx.setBpm(this.bpm || 120);
+      this.app.onDeckLoaded(this);
+    }
+
+    unload() {
+      this.pause();
+      this.track = null;
+      this.buffer = null;
+      this.duration = 0;
+      this.bpm = 0;
+      this.firstBeat = 0;
+      this.cuePoint = 0;
+      this.segPos = 0;
+      this.hotcues = new Array(8).fill(null);
+      this.loop = { active: false, start: 0, end: 0, beats: 0 };
+      this._loopIn = null;
+      this.app.onDeckState(this);
+    }
+
+    /* --------------------------------------------------------- transport */
+
+    get beatLen() {
+      return this.bpm ? 60 / this.bpm : 0;
+    }
+
+    get effectiveBpm() {
+      return this.bpm * this.rate;
+    }
+
+    get loaded() {
+      return !!this.buffer;
+    }
+
+    get position() {
+      if (!this.buffer) return 0;
+      if (!this.playing) return this.segPos;
+      const t = this.engine.ctx.currentTime;
+      const dt = Math.max(0, t - this.segTime);
+      let p = this.segPos + dt * this.segRate;
+      if (this.loop.active && this.loop.end > this.loop.start) {
+        const len = this.loop.end - this.loop.start;
+        if (p > this.loop.end) p = this.loop.start + ((p - this.loop.start) % len);
+      }
+      return Math.min(p, this.duration);
+    }
+
+    async play() {
+      if (!this.buffer || this.playing) return this.playing;
+      await this.engine.resume();
+      let pos = this.segPos;
+      if (this.loop.active && (pos < this.loop.start || pos >= this.loop.end - 0.01)) pos = this.loop.start;
+      if (pos >= this.duration - 0.02) pos = 0;
+      this._startSource(pos, true);
+      this.playing = true;
+      this.app.onDeckState(this);
+      return true;
+    }
+
+    pause() {
+      if (!this.playing) return;
+      const pos = this.position;
+      this.playing = false;
+      this.segPos = pos;
+      this._retireSource(0.015);
+      this.app.onDeckState(this);
+    }
+
+    toggle() {
+      if (!this.buffer) {
+        U.toast('Load a track on deck ' + this.id + ' first', 'bad');
+        return;
+      }
+      if (this.playing) this.pause();
+      else this.play();
+    }
+
+    seek(pos) {
+      if (!this.buffer) return;
+      pos = U.clamp(pos, 0, Math.max(0, this.duration - 0.005));
+      if (this.playing) this._startSource(pos, false);
+      else {
+        this.segPos = pos;
+        this.segTime = this.engine.ctx.currentTime;
+      }
+      this.app.onDeckState(this);
+    }
+
+    seekBeats(n) {
+      if (!this.bpm) {
+        this.seek(this.position + n * 0.5);
+        return;
+      }
+      this.seek(this.position + n * this.beatLen);
+    }
+
+    _startSource(offset, fadeIn) {
+      const ctx = this.engine.ctx;
+      const t0 = ctx.currentTime;
+      if (this.src) {
+        const old = this.src;
+        const oldGain = this.srcGainNode;
+        try {
+          oldGain.gain.cancelScheduledValues(t0);
+          oldGain.gain.setValueAtTime(oldGain.gain.value, t0);
+          oldGain.gain.linearRampToValueAtTime(0, t0 + 0.012);
+          old.stop(t0 + 0.03);
+        } catch (err) {}
+        setTimeout(() => {
+          try {
+            old.disconnect();
+            oldGain.disconnect();
+          } catch (err) {}
+        }, 120);
+      }
+
+      const src = ctx.createBufferSource();
+      src.buffer = this.buffer;
+      src.playbackRate.value = this.segRate;
+      if (this.loop.active) {
+        src.loop = true;
+        src.loopStart = this.loop.start;
+        src.loopEnd = this.loop.end;
+      }
+      const g = ctx.createGain();
+      const start = t0 + (fadeIn ? 0.012 : 0.002);
+      if (fadeIn) {
+        g.gain.setValueAtTime(0, start);
+        g.gain.linearRampToValueAtTime(1, start + 0.015);
+      } else {
+        g.gain.value = 1;
+      }
+      src.connect(g);
+      g.connect(this.srcGain);
+      src.start(start, U.clamp(offset, 0, Math.max(0, this.duration - 0.002)));
+      src.onended = () => {
+        if (this.src === src) {
+          this.src = null;
+          this.playing = false;
+          this.segPos = this.duration;
+          this.app.onDeckState(this);
+        }
+      };
+      this.src = src;
+      this.srcGainNode = g;
+      this.segPos = offset;
+      this.segTime = start;
+      this.segRate = this.rate;
+    }
+
+    _retireSource(fade) {
+      if (!this.src) return;
+      const ctx = this.engine.ctx;
+      const t0 = ctx.currentTime;
+      const src = this.src;
+      const g = this.srcGainNode;
+      this.src = null;
+      this.srcGainNode = null;
+      try {
+        src.onended = null;
+        g.gain.cancelScheduledValues(t0);
+        g.gain.setValueAtTime(g.gain.value, t0);
+        g.gain.linearRampToValueAtTime(0, t0 + fade);
+        src.stop(t0 + fade + 0.01);
+      } catch (err) {}
+      setTimeout(() => {
+        try {
+          src.disconnect();
+          g.disconnect();
+        } catch (err) {}
+      }, 200);
+    }
+
+    /* -------------------------------------------------------------- tempo */
+
+    setRate(rate, silent) {
+      if (!this.buffer) {
+        this.rate = rate;
+        return;
+      }
+      rate = U.clamp(rate, 0.25, 4);
+      const pos = this.position;
+      this.rate = rate;
+      this.segRate = rate;
+      this.segPos = pos;
+      this.segTime = this.engine.ctx.currentTime;
+      if (this.src) {
+        try {
+          this.src.playbackRate.setTargetAtTime(rate, this.engine.ctx.currentTime, 0.012);
+        } catch (err) {}
+      }
+      this.pitchPct = (rate - 1) * 100;
+      this._applyKeylock();
+      if (!silent) this.app.onDeckState(this);
+    }
+
+    setPitchPct(pct) {
+      this.setRate(1 + pct / 100);
+    }
+
+    bend(dir) {
+      if (!this.playing || !this.src) return;
+      const ctx = this.engine.ctx;
+      const base = this.segRate;
+      const target = U.clamp(base * (1 + dir * 0.06), 0.2, 4);
+      this.src.playbackRate.setTargetAtTime(target, ctx.currentTime, 0.01);
+      clearTimeout(this._bendTimer);
+      this._bendTimer = setTimeout(() => {
+        if (this.src) this.src.playbackRate.setTargetAtTime(base, ctx.currentTime, 0.03);
+      }, 190);
+    }
+
+    setKeylock(on) {
+      if (!this.pitchNode) {
+        U.toast('Keylock needs the AudioWorklet — serve the app over http://', 'bad');
+        this.keylock = false;
+        return;
+      }
+      this.keylock = !!on;
+      this._applyKeylock();
+      this.app.onDeckState(this);
+    }
+
+    _applyKeylock() {
+      if (!this.pitchNode) return;
+      try {
+        const semis = this.keylock ? U.clamp(-12 * Math.log2(this.rate || 1), -12, 12) : 0;
+        this.pitchNode.parameters.get('semitones').value = semis;
+        this.pitchNode.parameters.get('bypass').value = this.keylock && Math.abs(semis) > 0.01 ? 0 : 1;
+      } catch (err) {}
+    }
+
+    setBpm(bpm) {
+      if (!isFinite(bpm) || bpm <= 0) return;
+      bpm = U.clamp(bpm, 40, 300);
+      this.bpm = bpm;
+      if (this.track) this.track.bpm = bpm;
+      this.fx.setBpm(bpm);
+      if (this.loop.active && this.loop.beats) {
+        const len = this.loop.beats * this.beatLen;
+        this.loop.end = Math.min(this.duration, this.loop.start + len);
+        this._applyLoop();
+      }
+      this._saveState();
+      this.app.onDeckState(this);
+    }
+
+    nudgeGrid(dir) {
+      if (!this.bpm) return;
+      this.firstBeat = Math.max(0, this.firstBeat + dir * (this.beatLen / 8));
+      if (this.track) this.track.firstBeat = this.firstBeat;
+      this._saveState();
+      this.app.onDeckState(this);
+    }
+
+    tapTempo() {
+      const now = performance.now();
+      if (this._taps.length && now - this._taps[this._taps.length - 1] > 2400) this._taps = [];
+      this._taps.push(now);
+      if (this._taps.length > 9) this._taps.shift();
+      if (this._taps.length < 2) {
+        U.toast('Tap again…');
+        return;
+      }
+      const gaps = [];
+      for (let i = 1; i < this._taps.length; i++) gaps.push(this._taps[i] - this._taps[i - 1]);
+      gaps.sort((a, b) => a - b);
+      const med = gaps[Math.floor(gaps.length / 2)];
+      if (med > 120) this.setBpm(60000 / med);
+    }
+
+    nearestBeat(pos) {
+      if (!this.bpm) return pos;
+      const b = this.beatLen;
+      return this.firstBeat + Math.round((pos - this.firstBeat) / b) * b;
+    }
+
+    get quantize() {
+      return !!this.app.quantize;
+    }
+
+    syncTo(other) {
+      if (!this.buffer || !other || !other.buffer || !other.bpm || !this.bpm) {
+        U.toast('Sync needs two analysed tracks', 'bad');
+        return false;
+      }
+      const target = other.effectiveBpm;
+      const rate = U.clamp(target / this.bpm, 0.25, 4);
+      this.setRate(rate, true);
+      const ob = 60 / other.bpm;
+      const oPhase = U.frac((other.position - other.firstBeat) / ob);
+      const b = 60 / this.bpm;
+      const beatsIn = (this.position - this.firstBeat) / b;
+      const targetBeat = Math.round(beatsIn - oPhase) + oPhase;
+      let pos = this.firstBeat + targetBeat * b;
+      while (pos < 0) pos += b;
+      this.seek(U.clamp(pos, 0, Math.max(0, this.duration - 0.05)));
+      U.toast('Synced ' + this.id + ' → ' + other.id, 'ok');
+      return true;
+    }
+
+    /* -------------------------------------------------------------- loops */
+
+    _applyLoop() {
+      if (!this.src) return;
+      try {
+        this.src.loop = this.loop.active;
+        if (this.loop.active) {
+          this.src.loopStart = this.loop.start;
+          this.src.loopEnd = this.loop.end;
+        }
+      } catch (err) {}
+    }
+
+    loopBeats(beats) {
+      if (!this.buffer) return;
+      if (!this.bpm) {
+        U.toast('No BPM — tap a tempo first', 'bad');
+        return;
+      }
+      const len = beats * this.beatLen;
+      let start = this.quantize ? this.nearestBeat(this.position) : this.position;
+      if (start + len > this.duration) start = Math.max(0, this.duration - len);
+      this.loop = { active: true, start, end: Math.min(this.duration, start + len), beats };
+      this._loopIn = null;
+      this._applyLoop();
+      if (this.playing) this.seek(start);
+      else this.segPos = start;
+      this._saveState();
+      this.app.onDeckState(this);
+    }
+
+    loopIn() {
+      if (!this.buffer) return;
+      this._loopIn = this.position;
+      U.toast('Loop in @ ' + U.fmtClock(this._loopIn));
+    }
+
+    loopOut() {
+      if (!this.buffer) return;
+      const pos = this.position;
+      const a = this._loopIn == null ? Math.max(0, pos - (this.beatLen || 1)) : this._loopIn;
+      const start = Math.min(a, pos);
+      const end = Math.max(a, pos);
+      if (end - start < 0.03) {
+        U.toast('Loop too short', 'bad');
+        return;
+      }
+      this.loop = { active: true, start, end, beats: 0 };
+      this._applyLoop();
+      if (this.playing) this.seek(start);
+      this._saveState();
+      this.app.onDeckState(this);
+    }
+
+    exitLoop() {
+      if (!this.loop.active) return;
+      const { start, end } = this.loop;
+      const pos = this.position;
+      this.loop.active = false;
+      this._loopIn = null;
+      if (this.src) {
+        try {
+          this.src.loop = false;
+        } catch (err) {}
+      }
+      this.seek(pos >= start && pos < end ? end : pos);
+      this.app.onDeckState(this);
+    }
+
+    halveLoop() {
+      if (!this.loop.active) return;
+      const len = Math.max(0.03, (this.loop.end - this.loop.start) / 2);
+      this.loop.end = this.loop.start + len;
+      this.loop.beats = this.bpm ? len / this.beatLen : 0;
+      if (this.playing) this.seek(this.loop.start);
+      this._applyLoop();
+      this.app.onDeckState(this);
+    }
+
+    doubleLoop() {
+      if (!this.loop.active) return;
+      const len = Math.min(this.duration - this.loop.start, (this.loop.end - this.loop.start) * 2);
+      this.loop.end = this.loop.start + len;
+      this.loop.beats = this.bpm ? len / this.beatLen : 0;
+      this._applyLoop();
+      this.app.onDeckState(this);
+    }
+
+    /* ----------------------------------------------------------- hot cues */
+
+    setHotcue(i, pos) {
+      if (!this.buffer) return;
+      let p = pos == null ? this.position : pos;
+      if (this.quantize) p = this.nearestBeat(p);
+      this.hotcues[i] = U.clamp(p, 0, this.duration);
+      this._saveState();
+      this.app.onDeckState(this);
+    }
+
+    triggerHotcue(i) {
+      if (!this.buffer) return;
+      if (this.hotcues[i] == null) {
+        this.setHotcue(i);
+        return;
+      }
+      this.seek(this.hotcues[i]);
+    }
+
+    clearHotcue(i) {
+      this.hotcues[i] = null;
+      this._saveState();
+      this.app.onDeckState(this);
+    }
+
+    setCuePoint() {
+      if (!this.buffer) return;
+      this.cuePoint = this.position;
+      this._saveState();
+      this.app.onDeckState(this);
+    }
+
+    /* ------------------------------------------------------------ channel */
+
+    setTrim(v) {
+      const g = Math.pow(U.clamp(v, 0, 1), 2) * 1.4;
+      this.trim.gain.setTargetAtTime(g, this.engine.ctx.currentTime, 0.02);
+    }
+
+    setChannel(v) {
+      this.chGain.gain.setTargetAtTime(Math.pow(U.clamp(v, 0, 1), 2), this.engine.ctx.currentTime, 0.02);
+    }
+
+    setCrossfaderGain(g) {
+      this.xfGain.gain.setTargetAtTime(U.clamp(g, 0, 1), this.engine.ctx.currentTime, 0.01);
+    }
+
+    setCue(on) {
+      this.cueOn = !!on;
+      this.cueSend.gain.setTargetAtTime(on ? 1 : 0, this.engine.ctx.currentTime, 0.02);
+      this.app.onDeckState(this);
+    }
+
+    setEQ(band, v) {
+      const node = this.eq[band];
+      if (!node) return;
+      v = U.clamp(v, 0, 1);
+      const db = v < 0.5 ? (v - 0.5) * 120 : (v - 0.5) * 12;
+      node.gain.setTargetAtTime(U.dbToGain(db), this.engine.ctx.currentTime, 0.02);
+      this.eqValues = this.eqValues || { high: 0.5, mid: 0.5, low: 0.5 };
+      this.eqValues[band] = v;
+    }
+
+    setFilter(v) {
+      v = U.clamp(v, -1, 1);
+      const t = this.engine.ctx.currentTime;
+      if (v < 0) {
+        this.filterLP.frequency.setTargetAtTime(21000 * Math.pow(150 / 21000, -v), t, 0.02);
+        this.filterHP.frequency.setTargetAtTime(20, t, 0.02);
+      } else {
+        this.filterLP.frequency.setTargetAtTime(21000, t, 0.02);
+        this.filterHP.frequency.setTargetAtTime(20 * Math.pow(9000 / 20, v), t, 0.02);
+      }
+      this.filterValue = v;
+    }
+
+    /* ------------------------------------------------------------- scratch */
+
+    beginScratch() {
+      if (!this.buffer) return false;
+      this.scratching = true;
+      this._scratchWasPlaying = this.playing;
+      if (this.playing) this.pause();
+      this._scratchPos = this.segPos;
+      return true;
+    }
+
+    get scratchPos() {
+      return this._scratchPos || this.segPos || 0;
+    }
+
+    scratchBy(delta) {
+      if (!this.scratching) return;
+      this.scratchTo(this.scratchPos + delta);
+    }
+
+    scratchTo(pos) {
+      if (!this.buffer) return;
+      pos = U.clamp(pos, 0, Math.max(0, this.duration - 0.01));
+      const delta = pos - this._scratchPos;
+      this.segPos = pos;
+      this.segTime = this.engine.ctx.currentTime;
+      if (Math.abs(delta) > 0.0004) this._grain(pos, delta);
+      this._scratchPos = pos;
+    }
+
+    _grain(pos, delta) {
+      const ctx = this.engine.ctx;
+      const dur = U.clamp(Math.abs(delta) * 2.2, 0.035, 0.11);
+      const rate = U.clamp(Math.abs(delta) / (dur * 0.45), 0.35, 2.6);
+      const start = U.clamp(pos - dur * 0.45, 0, Math.max(0, this.duration - dur));
+      const now = ctx.currentTime + 0.002;
+      const s = ctx.createBufferSource();
+      s.buffer = this.buffer;
+      s.playbackRate.value = rate;
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.0001, now);
+      g.gain.linearRampToValueAtTime(0.9, now + dur * 0.25);
+      g.gain.linearRampToValueAtTime(0.0001, now + dur);
+      s.connect(g);
+      g.connect(this.srcGain);
+      s.start(now, start, dur);
+      s.onended = () => {
+        try {
+          s.disconnect();
+          g.disconnect();
+        } catch (err) {}
+      };
+    }
+
+    endScratch() {
+      if (!this.scratching) return;
+      this.scratching = false;
+      this.segTime = this.engine.ctx.currentTime;
+      if (this._scratchWasPlaying) this.play();
+      else this.app.onDeckState(this);
+    }
+
+    /* --------------------------------------------------------- persistence */
+
+    _stateKey() {
+      return this.track && this.track.key ? 'track:' + this.track.key : null;
+    }
+
+    _saveState() {
+      const key = this._stateKey();
+      if (!key) return;
+      U.store.set(key, {
+        bpm: this.bpm,
+        firstBeat: this.firstBeat,
+        cuePoint: this.cuePoint,
+        hotcues: this.hotcues,
+        loop: this.loop.active ? this.loop : null,
+      });
+    }
+
+    _loadState() {
+      const key = this._stateKey();
+      if (!key) return;
+      const s = U.store.get(key, null);
+      if (!s) return;
+      if (s.bpm) this.bpm = s.bpm;
+      if (typeof s.firstBeat === 'number') this.firstBeat = s.firstBeat;
+      if (typeof s.cuePoint === 'number') this.cuePoint = s.cuePoint;
+      if (Array.isArray(s.hotcues)) this.hotcues = s.hotcues.slice(0, 8);
+      if (s.loop && s.loop.active && s.loop.end > s.loop.start) {
+        this.loop = {
+          active: true,
+          start: s.loop.start,
+          end: Math.min(s.loop.end, this.duration),
+          beats: s.loop.beats || 0,
+        };
+      }
+      if (this.bpm) this.fx.setBpm(this.bpm);
+    }
+  }
+
+  DJ.Deck = Deck;
+})();

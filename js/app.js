@@ -1,0 +1,1340 @@
+/* Application: builds the console, wires every control, runs the render loop. */
+(function () {
+  'use strict';
+  const DJ = window.DJ;
+  const U = DJ.util;
+
+  class App {
+    constructor() {
+      this.engine = new DJ.AudioEngine();
+      this.decks = {};
+      this.crossfaderValue = 0.5;
+      this.xfCurve = 'smooth';
+      this.activeDeck = 'A';
+      this.quantize = true;
+      this.recording = false;
+      this.midiTargets = {};
+      this.midiLearnMode = false;
+      this._lastText = 0;
+      this._pickerTarget = null;
+    }
+
+    /* ------------------------------------------------------------- boot */
+
+    async init() {
+      try {
+        await this.engine.init();
+      } catch (err) {
+        console.error('[app] engine init failed', err);
+        U.toast('Audio engine failed: ' + err.message, 'bad');
+        return;
+      }
+
+      this.decks.A = new DJ.Deck(this, 'A');
+      this.decks.B = new DJ.Deck(this, 'B');
+      this.buildDeck('A');
+      this.buildDeck('B');
+      this.buildMixer();
+      this.buildTopbar();
+
+      this.library = new DJ.Library(this);
+      this.library.mount(document.getElementById('library'));
+      this.sampler = new DJ.Sampler(this);
+      this.sampler.mount(document.getElementById('pane-pads'));
+      this.video = new DJ.VideoEngine(this);
+      this.video.mount(document.getElementById('pane-video'));
+      this.buildPanes();
+      this.midi = new DJ.MIDI(this);
+      this.midi.ensureAccess();
+
+      this.buildFileInput();
+      this.buildFolderInput();
+      this.bindGlobal();
+
+      this.setCrossfader(0.5);
+      ['A', 'B'].forEach((id) => {
+        const deck = this.decks[id];
+        deck.ui.channel.set(0.85, true);
+        deck.setChannel(0.85);
+        deck.setTrim(0.85);
+        deck.setFilter(0);
+        deck.setEQ('low', 0.5);
+        deck.setEQ('mid', 0.5);
+        deck.setEQ('high', 0.5);
+      });
+      this.setActiveDeck('A');
+      this.updateAudioState();
+      setInterval(() => this.updateAudioState(), 1500);
+      this.startFrameLoop();
+      // Held back until the intro has cleared, or nobody reads it.
+      setTimeout(() => U.toast('Console ready — press DEMO in the library to load two test tracks', 'ok'), 3200);
+    }
+
+    /* -------------------------------------------------------- deck build */
+
+    deckTemplate(id) {
+      return (
+        '<div class="deck" data-deck="' + id + '">' +
+        '<header class="deck-head">' +
+        '<div class="deck-id">' + id + '</div>' +
+        '<div class="deck-title-col">' +
+        '<div class="deck-title empty" data-ref="title">no track loaded</div>' +
+        '<div class="deck-sub">' +
+        '<span class="val" data-ref="bpm">---</span><span>BPM</span>' +
+        '<span class="sep">·</span><span data-ref="key">—</span>' +
+        '<span class="sep">·</span><span data-ref="pitch">0.0%</span>' +
+        '<span class="sep">·</span><span data-ref="state">EMPTY</span>' +
+        '</div></div>' +
+        '<div class="deck-clock">' +
+        '<div class="clock-main" data-ref="time">0:00.0</div>' +
+        '<div class="clock-sub" data-ref="remain">-0:00</div>' +
+        '</div>' +
+        '<button class="tbtn small" data-act="load">LOAD</button>' +
+        '</header>' +
+
+        '<div class="waves">' +
+        '<canvas class="wave-overview" data-ref="waveOverview"></canvas>' +
+        '<canvas class="wave-zoom" data-ref="waveZoom"></canvas>' +
+        '</div>' +
+
+        '<div class="deck-body">' +
+        '<div class="deck-left">' +
+        '<div class="jog-row">' +
+        '<div class="jog" data-act="jog"><div class="jog-ring"></div><div class="jog-core">SCRATCH</div>' +
+        '<div class="jog-mark" data-ref="jogMark"></div></div>' +
+        '<div class="transport">' +
+        '<div class="transport-row">' +
+        '<button class="play" data-act="play" title="Play / pause">▶</button>' +
+        '<button class="tbtn" data-act="cue" title="Set / return to cue">CUE</button>' +
+        '<button class="tbtn" data-act="sync" title="Beat-match to the other deck">SYNC</button>' +
+        '</div>' +
+        '<div class="transport-row">' +
+        '<button class="tbtn small" data-act="benddn" title="Pitch bend down">BEND −</button>' +
+        '<button class="tbtn small" data-act="bendup" title="Pitch bend up">BEND +</button>' +
+        '<button class="tbtn small" data-act="keylock" title="Master tempo (keylock)">KEY</button>' +
+        '</div>' +
+        '<div class="transport-row">' +
+        '<button class="tbtn small" data-act="bpmhalf" title="Halve the BPM">÷2</button>' +
+        '<button class="tbtn small" data-act="tap" title="Tap tempo">TAP</button>' +
+        '<button class="tbtn small" data-act="bpmdbl" title="Double the BPM">×2</button>' +
+        '</div>' +
+        '</div></div>' +
+
+        '<div class="pads" data-ref="pads"></div>' +
+
+        '<div class="loops">' +
+        '<span class="lbl">LOOP</span>' +
+        '<div class="grp">' +
+        '<button data-loop="0.25">1/4</button><button data-loop="0.5">1/2</button>' +
+        '<button data-loop="1">1</button><button data-loop="2">2</button>' +
+        '<button data-loop="4">4</button><button data-loop="8">8</button>' +
+        '</div>' +
+        '<button data-act="loopin">IN</button><button data-act="loopout">OUT</button>' +
+        '<button data-act="loopexit">EXIT</button>' +
+        '<button data-act="loophalf">½</button><button data-act="loopdbl">×2</button>' +
+        '</div>' +
+
+        '<div class="loops">' +
+        '<span class="lbl">GRID</span>' +
+        '<button data-act="griddn">◄</button><button data-act="gridup">►</button>' +
+        '<span class="lbl" style="margin-left:6px">QUANT</span>' +
+        '<button class="on" data-act="quant">ON</button>' +
+        '<span class="grow"></span>' +
+        '<button data-act="eject">EJECT</button>' +
+        '</div>' +
+        '</div>' +
+
+        '<aside class="deck-right">' +
+        '<div class="pitch-block">' +
+        '<div class="pitch-fader" data-ref="pitchFader"></div>' +
+        '<div class="pitch-side">' +
+        '<div class="pitch-read" data-ref="pitchRead">0.0%</div>' +
+        '<div class="range-btns">' +
+        '<button class="range-btn on" data-range="8">±8</button>' +
+        '<button class="range-btn" data-range="16">±16</button>' +
+        '<button class="range-btn" data-range="50">±50</button>' +
+        '</div></div></div>' +
+        '<div class="knob-grid" data-ref="knobs"></div>' +
+        '<div class="fx-box">' +
+        '<div class="fx-head"><span class="lbl">FX</span><select data-ref="fxType"></select></div>' +
+        '<div class="fx-body"><div data-ref="fxKnob"></div>' +
+        '<select data-ref="fxDiv"></select>' +
+        '<button class="tbtn" data-act="fxon">OFF</button></div>' +
+        '</div>' +
+        '</aside>' +
+        '</div></div>'
+      );
+    }
+
+    buildDeck(id) {
+      const deck = this.decks[id];
+      const slot = document.getElementById('deck-slot-' + id.toLowerCase());
+      slot.innerHTML = this.deckTemplate(id);
+      const el = slot.querySelector('.deck');
+      const q = (sel) => el.querySelector(sel);
+
+      deck.ui = {};
+      deck.view = {
+        el,
+        title: q('[data-ref="title"]'),
+        bpm: q('[data-ref="bpm"]'),
+        key: q('[data-ref="key"]'),
+        pitch: q('[data-ref="pitch"]'),
+        state: q('[data-ref="state"]'),
+        time: q('[data-ref="time"]'),
+        remain: q('[data-ref="remain"]'),
+        play: q('[data-act="play"]'),
+        jog: q('[data-act="jog"]'),
+        jogMark: q('[data-ref="jogMark"]'),
+        exitBtn: q('[data-act="loopexit"]'),
+        loopBtns: U.$$('[data-loop]', el),
+        rangeBtns: U.$$('[data-range]', el),
+        pitchRead: q('[data-ref="pitchRead"]'),
+        pads: [],
+      };
+
+      this.createKnobs(deck);
+      this.createPitchFader(deck);
+      this.createFx(deck);
+      this.createPads(deck);
+      this.createWaves(deck);
+      this.bindDeckEvents(deck);
+    }
+
+    createKnobs(deck) {
+      const host = deck.view.el.querySelector('[data-ref="knobs"]');
+      const add = (label, opts, action, apply) => {
+        const knob = new DJ.Knob(Object.assign({ label, midi: action, size: 42, onChange: apply }, opts));
+        host.appendChild(knob.el);
+        this.midiTargets[action] = (v01) => knob.set(knob.min + v01 * (knob.max - knob.min));
+        return knob;
+      };
+      const p = 'deck:' + deck.id + ':';
+      deck.ui.trim = add('TRIM', { min: 0, max: 1, value: 0.85, default: 0.85 }, p + 'trim', (v) => deck.setTrim(v));
+      deck.ui.filter = add('FILTER', { min: -1, max: 1, value: 0, default: 0, bipolar: true }, p + 'filter', (v) => deck.setFilter(v));
+      deck.ui.high = add('HIGH', { min: 0, max: 1, value: 0.5, default: 0.5 }, p + 'eqhigh', (v) => deck.setEQ('high', v));
+      deck.ui.mid = add('MID', { min: 0, max: 1, value: 0.5, default: 0.5 }, p + 'eqmid', (v) => deck.setEQ('mid', v));
+      deck.ui.low = add('LOW', { min: 0, max: 1, value: 0.5, default: 0.5 }, p + 'eqlow', (v) => deck.setEQ('low', v));
+    }
+
+    createPitchFader(deck) {
+      const host = deck.view.el.querySelector('[data-ref="pitchFader"]');
+      deck.ui.pitchFader = new DJ.Fader({
+        min: -1,
+        max: 1,
+        value: 0,
+        default: 0,
+        snap: 0.05,
+        midi: 'deck:' + deck.id + ':pitch',
+        onChange: (v) => deck.setPitchPct(v * deck.pitchRange),
+      });
+      host.appendChild(deck.ui.pitchFader.el);
+      this.midiTargets['deck:' + deck.id + ':pitch'] = (v01) => {
+        deck.ui.pitchFader.set(v01 * 2 - 1);
+      };
+    }
+
+    createFx(deck) {
+      const el = deck.view.el;
+      const typeSel = el.querySelector('[data-ref="fxType"]');
+      typeSel.innerHTML = DJ.FXUnit.TYPES.map((t) => '<option value="' + t + '">' + t + '</option>').join('');
+      typeSel.value = 'NONE';
+      typeSel.addEventListener('change', () => {
+        deck.fx.setType(typeSel.value);
+        deck.fxEnabled = typeSel.value !== 'NONE';
+        this.syncFxButton(deck);
+      });
+
+      const divSel = el.querySelector('[data-ref="fxDiv"]');
+      const divs = [
+        ['1/4', 0.25],
+        ['3/8', 0.375],
+        ['1/2', 0.5],
+        ['3/4', 0.75],
+        ['1/1', 1],
+      ];
+      divSel.innerHTML = divs.map((d) => '<option value="' + d[1] + '">' + d[0] + '</option>').join('');
+      divSel.value = '0.5';
+      divSel.addEventListener('change', () => deck.fx.setDivision(parseFloat(divSel.value)));
+
+      const knobHost = el.querySelector('[data-ref="fxKnob"]');
+      deck.fxAmount = 0.5;
+      deck.fxEnabled = false;
+      deck.ui.fx = new DJ.Knob({
+        label: 'DEPTH',
+        size: 40,
+        min: 0,
+        max: 1,
+        value: 0.5,
+        default: 0.5,
+        midi: 'deck:' + deck.id + ':fx',
+        onChange: (v) => {
+          deck.fxAmount = v;
+          if (deck.fxEnabled) deck.fx.setAmount(v);
+        },
+      });
+      knobHost.appendChild(deck.ui.fx.el);
+      this.midiTargets['deck:' + deck.id + ':fx'] = (v01) => deck.ui.fx.set(v01);
+    }
+
+    syncFxButton(deck) {
+      const btn = deck.view.el.querySelector('[data-act="fxon"]');
+      btn.classList.toggle('on', !!deck.fxEnabled);
+      btn.textContent = deck.fxEnabled ? 'ON' : 'OFF';
+    }
+
+    createPads(deck) {
+      const host = deck.view.el.querySelector('[data-ref="pads"]');
+      for (let i = 0; i < 8; i++) {
+        const btn = U.h(
+          '<button class="pad" data-cue="' + i + '" style="--pc:' + DJ.PAD_COLORS[i] + '" data-midi="deck:' + deck.id + ':hotcue:' + i + '">' +
+            '<span class="pad-i">' + (i + 1) + '</span><span class="pad-t">—</span></button>'
+        );
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          if (e.shiftKey) deck.clearHotcue(i);
+          else {
+            deck.triggerHotcue(i);
+            this.midi.feedbackFor('deck:' + deck.id + ':hotcue:' + i);
+            btn.classList.add('hit');
+            setTimeout(() => btn.classList.remove('hit'), 110);
+          }
+        });
+        host.appendChild(btn);
+        deck.view.pads.push(btn);
+        this.midiTargets['deck:' + deck.id + ':hotcue:' + i] = (v) => {
+          if (v > 0.5) deck.triggerHotcue(i);
+        };
+      }
+    }
+
+    createWaves(deck) {
+      const el = deck.view.el;
+      const ov = new DJ.WaveformView(el.querySelector('[data-ref="waveOverview"]'), 'overview');
+      const zoom = new DJ.WaveformView(el.querySelector('[data-ref="waveZoom"]'), 'zoom');
+
+      // The canvases are measured once at build time; if the grid has not settled yet
+      // they keep a stale size. Re-measure whenever the element actually changes size.
+      if (window.ResizeObserver) {
+        const ro = new ResizeObserver(() => {
+          ov.resize();
+          zoom.resize();
+          ov.draw();
+          zoom.draw();
+        });
+        ro.observe(ov.cv);
+        ro.observe(zoom.cv);
+      }
+      ov.attach(deck);
+      zoom.attach(deck);
+      deck.ui.waveOverview = ov;
+      deck.ui.waveZoom = zoom;
+      [ov, zoom].forEach((view) => {
+        view.cv.addEventListener('pointerdown', (e) => {
+          if (!deck.loaded) return;
+          e.preventDefault();
+          deck.seek(view.timeAt(e.clientX));
+        });
+      });
+    }
+
+    bindDeckEvents(deck) {
+      const el = deck.view.el;
+
+      el.addEventListener('pointerdown', () => this.setActiveDeck(deck.id), true);
+
+      el.addEventListener('click', (e) => {
+        const loop = e.target.closest('[data-loop]');
+        if (loop) {
+          deck.loopBeats(parseFloat(loop.dataset.loop));
+          return;
+        }
+        const range = e.target.closest('[data-range]');
+        if (range) {
+          this.setPitchRange(deck, parseFloat(range.dataset.range));
+          return;
+        }
+        const act = e.target.closest('[data-act]');
+        if (act) this.deckAction(deck, act.dataset.act, act);
+      });
+
+      // scratch jog
+      const jog = deck.view.jog;
+      let pointerId = null;
+      let lastY = 0;
+      let rot = 0;
+      jog.addEventListener('pointerdown', (e) => {
+        if (!deck.loaded) return;
+        e.preventDefault();
+        pointerId = e.pointerId;
+        try {
+          jog.setPointerCapture(e.pointerId);
+        } catch (err) {}
+        if (deck.beginScratch()) {
+          lastY = e.clientY;
+          jog.classList.add('scratching');
+        }
+      });
+      jog.addEventListener('pointermove', (e) => {
+        if (pointerId !== e.pointerId || !deck.scratching) return;
+        const dy = lastY - e.clientY;
+        lastY = e.clientY;
+        deck.scratchBy(dy * 0.0045);
+        rot += dy * 1.6;
+        deck.view.jogMark.style.transform = 'rotate(' + (rot % 360) + 'deg)';
+      });
+      const endJog = (e) => {
+        if (pointerId !== e.pointerId) return;
+        pointerId = null;
+        jog.classList.remove('scratching');
+        deck.endScratch();
+      };
+      jog.addEventListener('pointerup', endJog);
+      jog.addEventListener('pointercancel', endJog);
+
+      // drop a file straight onto a deck, or drag a library track onto it
+      el.addEventListener('dragover', (e) => {
+        const types = (e.dataTransfer && Array.from(e.dataTransfer.types || [])) || [];
+        if (types.indexOf('Files') < 0 && types.indexOf('application/x-tdj-track') < 0) return;
+        e.preventDefault();
+        try {
+          e.dataTransfer.dropEffect = 'copy';
+        } catch (err) {}
+      });
+      el.addEventListener('drop', (e) => {
+        const dt = e.dataTransfer;
+        const trackId = Number((dt && dt.getData && dt.getData('application/x-tdj-track')) || 0);
+        if (trackId) {
+          e.preventDefault();
+          e.stopPropagation();
+          document.getElementById('drop-overlay').classList.remove('show');
+          const dragged = this.library.tracks.find((t) => t.id === trackId);
+          if (dragged) this.library.load(dragged, deck.id);
+          return;
+        }
+        const files = Array.from((dt && dt.files) || []);
+        if (!files.length) return;
+        e.preventDefault();
+        e.stopPropagation();
+        document.getElementById('drop-overlay').classList.remove('show');
+        const media = files.filter((f) => U.isMediaFile(f));
+        if (!media.length) {
+          U.toast('That drop has no audio or video in it', 'bad');
+          return;
+        }
+        this.loadFileToDeck(deck, media[0]);
+        if (media.length > 1) this.library.addFiles(media.slice(1));
+      });
+    }
+
+    /* ------------------------------------------------------------- mixer */
+
+    buildMixer() {
+      const mixer = document.getElementById('mixer');
+      const strip = (id) =>
+        '<div class="strip" data-deck="' + id + '">' +
+        '<div class="strip-head"><span>' + id + '</span><span class="dot"></span></div>' +
+        '<div class="strip-body"><div style="flex:1" data-ref="fader-' + id + '"></div>' +
+        '<canvas class="meter" data-ref="meter-' + id + '" width="18" height="120"></canvas></div>' +
+        '<div class="strip-foot"><button class="tbtn" data-act="pfl-' + id + '">PFL</button></div>' +
+        '</div>';
+
+      mixer.innerHTML =
+        '<div class="mixer-top"><div class="strip-row">' + strip('A') + strip('B') + '</div></div>' +
+        '<div class="xf-zone">' +
+        '<div class="xf-labels"><span>A</span><span class="mid">CROSSFADER</span><span>B</span></div>' +
+        '<div class="xf-row"><div style="flex:1" data-ref="xfader"></div></div>' +
+        '<div class="xf-curve"><span>CURVE</span>' +
+        '<select data-ref="curve"><option value="smooth">SMOOTH</option><option value="linear">LINEAR</option><option value="sharp">SHARP</option></select>' +
+        '<button class="chip" data-act="automix">AUTO MIX</button></div>' +
+        '</div>';
+
+      ['A', 'B'].forEach((id) => {
+        const deck = this.decks[id];
+        deck.ui.channel = new DJ.Fader({
+          min: 0,
+          max: 1,
+          value: 0.85,
+          default: 0.85,
+          midi: 'deck:' + id + ':channel',
+          onChange: (v) => deck.setChannel(v),
+        });
+        mixer.querySelector('[data-ref="fader-' + id + '"]').appendChild(deck.ui.channel.el);
+        this.midiTargets['deck:' + id + ':channel'] = (v01) => deck.ui.channel.set(v01);
+
+        deck.ui.meter = new DJ.Meter(mixer.querySelector('[data-ref="meter-' + id + '"]'), [deck.meterL, deck.meterR]);
+
+        const pfl = mixer.querySelector('[data-act="pfl-' + id + '"]');
+        pfl.addEventListener('click', () => {
+          deck.setCue(!deck.cueOn);
+          pfl.classList.toggle('on', !!deck.cueOn);
+        });
+      });
+
+      this.xfader = new DJ.Fader({
+        horizontal: true,
+        min: 0,
+        max: 1,
+        value: 0.5,
+        default: 0.5,
+        midi: 'app:crossfader',
+        onChange: (v) => this.setCrossfader(v),
+      });
+      mixer.querySelector('[data-ref="xfader"]').appendChild(this.xfader.el);
+      this.midiTargets['app:crossfader'] = (v01) => this.xfader.set(v01);
+
+      const curve = mixer.querySelector('[data-ref="curve"]');
+      curve.addEventListener('change', () => {
+        this.xfCurve = curve.value;
+        this.applyCrossfader();
+      });
+      mixer.querySelector('[data-act="automix"]').addEventListener('click', () => this.autoMix());
+    }
+
+    buildTopbar() {
+      this.masterFader = new DJ.Fader({
+        min: 0,
+        max: 1,
+        value: 0.85,
+        default: 0.85,
+        midi: 'app:master',
+        onChange: (v) => this.engine.setMaster(v),
+      });
+      document.getElementById('master-fader').appendChild(this.masterFader.el);
+      this.midiTargets['app:master'] = (v01) => this.masterFader.set(v01);
+
+      this.masterMeter = new DJ.Meter(document.getElementById('master-meter'), [this.engine.masterL, this.engine.masterR]);
+
+      document.getElementById('btn-record').addEventListener('click', () => this.toggleRecord());
+      document.getElementById('btn-split').addEventListener('click', (e) => {
+        this.engine.setSplitCue(!this.engine.splitCue);
+        e.currentTarget.classList.toggle('on', this.engine.splitCue);
+      });
+      document.getElementById('btn-midi').addEventListener('click', async () => {
+        await this.midi.ensureAccess();
+        this.openMidi();
+      });
+      document.getElementById('btn-help').addEventListener('click', () => this.openHelp());
+      document.getElementById('modal-close').addEventListener('click', () => this.closeModal());
+      document.getElementById('modal').addEventListener('click', (e) => {
+        if (e.target.id === 'modal') this.closeModal();
+      });
+    }
+
+    buildFileInput() {
+      this.fileInput = document.createElement('input');
+      this.fileInput.type = 'file';
+      this.fileInput.accept =
+        'audio/*,video/*,' +
+        '.wav,.mp3,.flac,.ogg,.oga,.opus,.m4a,.aac,.wma,.aiff,.ape,.wv,.mka,' +
+        '.mp4,.m4v,.mov,.webm,.ogv,.mkv,.avi,.wmv,.flv,.mpg,.mpeg,.ts,.m2ts,.vob,.3gp';
+      this.fileInput.multiple = true;
+      this.fileInput.style.display = 'none';
+      document.body.appendChild(this.fileInput);
+      this.fileInput.addEventListener('change', () => {
+        const files = Array.from(this.fileInput.files || []);
+        if (!files.length) return;
+        if (this._pickerTarget) {
+          this.loadFileToDeck(this._pickerTarget, files[0]);
+          this._pickerTarget = null;
+        } else {
+          this.library.addFiles(files);
+        }
+      });
+    }
+
+    pickFiles() {
+      this._pickerTarget = null;
+      this.fileInput.value = '';
+      this.fileInput.click();
+    }
+
+    pickFile(deck) {
+      this._pickerTarget = deck;
+      this.fileInput.value = '';
+      this.fileInput.click();
+    }
+
+    buildFolderInput() {
+      this.folderInput = document.createElement('input');
+      this.folderInput.type = 'file';
+      this.folderInput.multiple = true;
+      this.folderInput.setAttribute('webkitdirectory', '');
+      this.folderInput.setAttribute('directory', '');
+      this.folderInput.style.display = 'none';
+      document.body.appendChild(this.folderInput);
+      this.folderInput.addEventListener('change', () => {
+        const files = Array.from(this.folderInput.files || []);
+        if (!files.length) return;
+        const rel = files[0].webkitRelativePath || '';
+        const top = rel ? rel.split('/')[0] : 'folder';
+        const media = files.filter((f) => U.isMediaFile(f));
+        if (!media.length) {
+          U.toast('No audio or video in ' + top, 'bad');
+          return;
+        }
+        this.library.addFiles(media, top);
+      });
+    }
+
+    // One click maps a whole music folder: every audio file, subfolders included.
+    async pickFolder() {
+      if (typeof window.showDirectoryPicker === 'function') {
+        let dir = null;
+        try {
+          dir = await window.showDirectoryPicker({ id: 'tdj-music', mode: 'read' });
+        } catch (err) {
+          if (err && (err.name === 'AbortError' || err.name === 'NotAllowedError')) return;
+          dir = null;
+        }
+        if (dir) {
+          await this.importFolderHandle(dir);
+          return;
+        }
+      }
+      this.folderInput.value = '';
+      this.folderInput.click();
+    }
+
+    // Used by FOLDER and by the RESTORE chip, so a remembered folder comes back
+    // the same way it went in.
+    async importFolderHandle(dir) {
+      this.library.rememberFolder(dir, dir.name);
+      U.toast('Reading ' + dir.name + '…');
+      try {
+        const files = await filesFromDirectory(dir, [], 0);
+        const media = files.filter((f) => U.isMediaFile(f));
+        if (!media.length) {
+          U.toast('No audio or video in ' + dir.name, 'bad');
+          return;
+        }
+        this.library.addFiles(media, dir.name);
+      } catch (err) {
+        console.warn('[folder]', err);
+        U.toast('Could not read that folder: ' + (err && err.message ? err.message : err), 'bad');
+      }
+    }
+
+    async loadFileToDeck(deck, file) {
+      try {
+        U.toast('Loading ' + file.name + '…');
+        const track = await this.library.addFile(file);
+        if (track) deck.load(track);
+      } catch (err) {
+        console.error(err);
+        U.toast('Could not load ' + file.name, 'bad');
+      }
+    }
+
+    /* ------------------------------------------------------------ actions */
+
+    other(deck) {
+      return this.decks[deck.id === 'A' ? 'B' : 'A'];
+    }
+
+    setActiveDeck(id) {
+      this.activeDeck = id;
+      Object.keys(this.decks).forEach((key) => {
+        const d = this.decks[key];
+        if (d && d.view) d.view.el.classList.toggle('active', key === id);
+      });
+    }
+
+    deckAction(deck, act, el) {
+      switch (act) {
+        case 'play':
+          deck.toggle();
+          break;
+        case 'cue':
+          this.cuePressed(deck);
+          break;
+        case 'sync':
+          deck.syncTo(this.other(deck));
+          break;
+        case 'benddn':
+          deck.bend(-1);
+          break;
+        case 'bendup':
+          deck.bend(1);
+          break;
+        case 'keylock':
+          deck.setKeylock(!deck.keylock);
+          if (el) el.classList.toggle('on', deck.keylock);
+          break;
+        case 'tap':
+          deck.tapTempo();
+          break;
+        case 'bpmhalf':
+          if (deck.bpm) deck.setBpm(deck.bpm / 2);
+          break;
+        case 'bpmdbl':
+          if (deck.bpm) deck.setBpm(deck.bpm * 2);
+          break;
+        case 'griddn':
+          deck.nudgeGrid(-1);
+          break;
+        case 'gridup':
+          deck.nudgeGrid(1);
+          break;
+        case 'loopin':
+          deck.loopIn();
+          break;
+        case 'loopout':
+          deck.loopOut();
+          break;
+        case 'loopexit':
+          deck.exitLoop();
+          break;
+        case 'loophalf':
+          deck.halveLoop();
+          break;
+        case 'loopdbl':
+          deck.doubleLoop();
+          break;
+        case 'quant':
+          this.quantize = !this.quantize;
+          if (el) {
+            el.classList.toggle('on', this.quantize);
+            el.textContent = this.quantize ? 'ON' : 'OFF';
+          }
+          break;
+        case 'eject':
+          if (deck.loaded) {
+            deck.unload();
+            if (this.video) this.video.attach(deck.id, null);
+            deck.view.title.textContent = 'no track loaded';
+            deck.view.title.classList.add('empty');
+            deck.view.el.classList.remove('loaded');
+            deck.view.key.textContent = '—';
+            deck._padSig = null;
+          }
+          break;
+        case 'fxon':
+          deck.fxEnabled = !deck.fxEnabled;
+          deck.fx.setAmount(deck.fxEnabled ? deck.fxAmount : 0);
+          this.syncFxButton(deck);
+          break;
+        case 'load':
+          this.pickFile(deck);
+          break;
+        default:
+          break;
+      }
+    }
+
+    cuePressed(deck) {
+      if (!deck.loaded) return;
+      if (deck.playing) {
+        deck.pause();
+        deck.seek(deck.cuePoint);
+        return;
+      }
+      if (Math.abs(deck.position - deck.cuePoint) < 0.03) {
+        deck.play();
+      } else {
+        deck.setCuePoint();
+        U.toast('Cue set @ ' + U.fmtClock(deck.cuePoint));
+      }
+    }
+
+    setPitchRange(deck, range) {
+      deck.pitchRange = range;
+      deck.view.rangeBtns.forEach((b) => b.classList.toggle('on', parseFloat(b.dataset.range) === range));
+      deck.setPitchPct(U.clamp(deck.pitchPct, -range, range));
+    }
+
+    setCrossfader(v) {
+      this.crossfaderValue = U.clamp(v, 0, 1);
+      this.applyCrossfader();
+    }
+
+    applyCrossfader() {
+      const x = this.crossfaderValue;
+      let ga;
+      let gb;
+      switch (this.xfCurve) {
+        case 'linear':
+          ga = 1 - x;
+          gb = x;
+          break;
+        case 'sharp':
+          ga = U.clamp((0.5 - x) * 8 + 1, 0, 1);
+          gb = U.clamp((x - 0.5) * 8 + 1, 0, 1);
+          break;
+        default:
+          ga = Math.cos((x * Math.PI) / 2);
+          gb = Math.sin((x * Math.PI) / 2);
+      }
+      if (this.decks.A) this.decks.A.setCrossfaderGain(ga);
+      if (this.decks.B) this.decks.B.setCrossfaderGain(gb);
+    }
+
+    animateCrossfade(from, to, seconds) {
+      const t0 = performance.now();
+      cancelAnimationFrame(this._xfRaf);
+      const step = () => {
+        const k = U.clamp((performance.now() - t0) / Math.max(80, seconds * 1000), 0, 1);
+        const eased = k * k * (3 - 2 * k);
+        this.setCrossfader(from + (to - from) * eased);
+        if (this.xfader) this.xfader.set(this.crossfaderValue, true);
+        if (k < 1) this._xfRaf = requestAnimationFrame(step);
+      };
+      step();
+    }
+
+    autoMix() {
+      const A = this.decks.A;
+      const B = this.decks.B;
+      const src = A.playing ? A : B.playing ? B : null;
+      const dst = src === A ? B : A;
+      if (!src) {
+        U.toast('Start a deck first, then press AUTO MIX', 'bad');
+        return;
+      }
+      if (!dst.loaded) {
+        U.toast('Load a track on deck ' + dst.id + ' first', 'bad');
+        return;
+      }
+      dst.syncTo(src);
+      if (!dst.playing) dst.play();
+      const beats = 8;
+      const seconds = (60 / (src.effectiveBpm || 120)) * beats;
+      const from = this.crossfaderValue;
+      const to = dst.id === 'B' ? 1 : 0;
+      this.animateCrossfade(from, to, seconds);
+      U.toast('Auto-mixing over ' + beats + ' beats → deck ' + dst.id, 'ok');
+    }
+
+    /* ---------------------------------------------------------- recording */
+
+    async toggleRecord() {
+      const btn = document.getElementById('btn-record');
+      if (!this.recording) {
+        try {
+          await this.engine.startRecording();
+          this.recording = true;
+          this._recStart = performance.now();
+          btn.classList.add('live');
+          btn.textContent = '■ STOP';
+          U.toast('Recording master output…', 'ok');
+        } catch (err) {
+          U.toast(err.message || 'Recording unavailable', 'bad');
+        }
+        return;
+      }
+      const blob = await this.engine.stopRecording();
+      this.recording = false;
+      btn.classList.remove('live');
+      btn.textContent = '● REC';
+      if (!blob) {
+        U.toast('Nothing was recorded', 'bad');
+        return;
+      }
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+      U.download(blob, 'take-dj-over-' + stamp + '.wav');
+      U.toast('Saved ' + (blob.size / 1048576).toFixed(1) + ' MB WAV', 'ok');
+    }
+
+    /* --------------------------------------------------------------- demo */
+
+    async loadDemo() {
+      try {
+        U.toast('Synthesising demo tracks…');
+        const ctx = this.engine.ctx;
+        const a = await DJ.makeDemoTrack(ctx, 'A');
+        const b = await DJ.makeDemoTrack(ctx, 'B');
+        const ta = await this.library.addBuffer(a.buffer, a.name, 'demo-a', a.bpm, 0);
+        const tb = await this.library.addBuffer(b.buffer, b.name, 'demo-b', b.bpm, 0);
+        this.decks.A.load(ta);
+        this.decks.B.load(tb);
+        U.toast('Demo loaded on A and B — play one, then SYNC the other', 'ok');
+      } catch (err) {
+        console.error(err);
+        U.toast('Demo generation failed: ' + err.message, 'bad');
+      }
+    }
+
+    /* ------------------------------------------------------------- render */
+
+    startFrameLoop() {
+      this._lastFrameAt = 0;
+      this._stallReported = false;
+      const loop = (ts) => {
+        requestAnimationFrame(loop);
+        this.frame(ts);
+      };
+      requestAnimationFrame(loop);
+
+      // Chromium stops requestAnimationFrame for an occluded or hidden window --
+      // an RDP session, a minimised window, another window on top -- while Web Audio
+      // keeps playing. The clock and the waveforms then freeze even though the track
+      // is running. This watchdog drives the same frame at ~8 fps whenever rAF has
+      // gone quiet for 250 ms, so the console never looks dead.
+      setInterval(() => {
+        if (performance.now() - (this._lastFrameAt || 0) < 250) return;
+        if (!this._stallReported) {
+          this._stallReported = true;
+          if (U.report) U.report('render loop: requestAnimationFrame stalled, interval fallback is driving the UI');
+        }
+        this.frame(performance.now());
+      }, 120);
+    }
+
+    frame(ts) {
+      this._lastFrameAt = performance.now();
+      try {
+        this.renderFrame(ts);
+      } catch (err) {
+        this._frameErrors = (this._frameErrors || 0) + 1;
+        if (this._frameErrors === 1) {
+          console.error('[frame]', err);
+          if (U.report) U.report('frame error: ' + (err && err.stack ? err.stack : err));
+        }
+      }
+    }
+
+    renderFrame(ts) {
+      const text = ts - this._lastText > 45;
+      if (text) this._lastText = ts;
+      for (const deck of [this.decks.A, this.decks.B]) {
+        try {
+          this.renderDeck(deck, text);
+        } catch (err) {
+          this._deckErrors = this._deckErrors || {};
+          if (!this._deckErrors[deck.id]) {
+            this._deckErrors[deck.id] = err;
+            console.error('[renderDeck ' + deck.id + ']', err);
+            if (U.report) U.report('renderDeck ' + deck.id + ' error: ' + (err && err.stack ? err.stack : err));
+          }
+        }
+      }
+      const midiLed = document.getElementById('midi-led');
+      if (midiLed && this.midi) {
+        midiLed.classList.toggle('on', !!this.midi.lastMessageAt && performance.now() - this.midi.lastMessageAt < 150);
+      }
+      if (this.masterMeter) {
+        this.masterMeter.draw();
+        if (text) {
+          const lvl = this.masterMeter.level;
+          const dbEl = document.getElementById('master-db');
+          if (dbEl) dbEl.textContent = lvl > 0.0008 ? U.gainToDb(lvl).toFixed(1) : '-∞';
+        }
+      }
+    }
+
+    renderDeck(deck, text) {
+      if (!deck || !deck.view) return;
+      const v = deck.view;
+      if (text) {
+        const pos = deck.position;
+        v.time.textContent = U.fmtClock(pos);
+        v.remain.textContent = '-' + U.fmtShort(Math.max(0, deck.duration - pos));
+        const bpmTxt = deck.bpm ? U.fmtBpm(deck.effectiveBpm) : '---';
+        if (v.bpm.textContent !== bpmTxt) v.bpm.textContent = bpmTxt;
+        v.pitch.textContent = U.fmtPct(deck.pitchPct);
+        v.pitchRead.textContent = U.fmtPct(deck.pitchPct);
+        v.state.textContent = deck.scratching
+          ? 'SCRATCH'
+          : deck.loop.active
+          ? 'LOOP'
+          : deck.playing
+          ? 'PLAYING'
+          : deck.loaded
+          ? 'PAUSED'
+          : 'EMPTY';
+        v.play.textContent = deck.playing ? '❚❚' : '▶';
+        v.play.classList.toggle('playing', deck.playing);
+        v.play.disabled = !deck.loaded;
+        v.exitBtn.classList.toggle('on', deck.loop.active);
+        v.loopBtns.forEach((b) => {
+          const beats = parseFloat(b.dataset.loop);
+          b.classList.toggle('on', deck.loop.active && deck.loop.beats > 0 && Math.abs(deck.loop.beats - beats) < 0.02);
+        });
+        const sig = deck.hotcues.map((h) => (h == null ? '-' : h.toFixed(2))).join('|');
+        if (sig !== deck._padSig) {
+          deck._padSig = sig;
+          this.renderPads(deck);
+        }
+        if (deck.ui.pitchFader && !deck.ui.pitchFader.dragging) {
+          const n = U.clamp(deck.pitchPct / (deck.pitchRange || 8), -1, 1);
+          deck.ui.pitchFader.set(n, true);
+        }
+        const keyBtn = v.el.querySelector('[data-act="keylock"]');
+        if (keyBtn) keyBtn.classList.toggle('on', !!deck.keylock);
+        this.syncFxButton(deck);
+      }
+      const waves = deck.ui || {};
+      if (waves.waveOverview) waves.waveOverview.draw();
+      if (waves.waveZoom) waves.waveZoom.draw();
+      if (deck.ui.meter) deck.ui.meter.draw();
+    }
+
+    renderPads(deck) {
+      deck.view.pads.forEach((btn, i) => {
+        const t = deck.hotcues[i];
+        const set = t != null;
+        btn.classList.toggle('set', set);
+        const label = btn.querySelector('.pad-t');
+        if (label) label.textContent = set ? U.fmtClock(t) : '—';
+        btn.title = set
+          ? 'Hot cue ' + (i + 1) + ' @ ' + U.fmtClock(t) + ' — shift-click to clear'
+          : 'Set hot cue ' + (i + 1);
+      });
+    }
+
+    /* ------------------------------------------------------- deck callbacks */
+
+    buildPanes() {
+      const section = document.getElementById('sampler');
+      const tabs = U.$$('.ptab', section);
+      const panes = {
+        pads: document.getElementById('pane-pads'),
+        video: document.getElementById('pane-video'),
+      };
+      const show = (name) => {
+        tabs.forEach((b) => b.classList.toggle('on', b.dataset.pane === name));
+        Object.keys(panes).forEach((k) => {
+          if (panes[k]) panes[k].hidden = k !== name;
+        });
+        if (name === 'video' && this.video) this.video.paint();
+      };
+      tabs.forEach((b) => b.addEventListener('click', () => show(b.dataset.pane)));
+      this.showPane = show;
+      show('pads');
+    }
+
+    onDeckLoaded(deck) {
+      if (this.video) this.video.attach(deck.id, deck.track);
+      if (!deck.track) return;
+      deck.track.accent = deck.id === 'A' ? '#23d5ee' : '#f45fb0';
+      const v = deck.view;
+      if (!v) return;
+      v.title.textContent = deck.track.name;
+      v.title.classList.remove('empty');
+      v.el.classList.add('loaded');
+      v.key.textContent = deck.track.keyName || '—';
+      v.el.querySelector('[data-ref="key"]').textContent = deck.track.keyName || '—';
+      deck.ui.waveOverview.cacheKey = '';
+      deck.ui.waveZoom.cacheKey = '';
+      deck._padSig = null;
+      this.renderPads(deck);
+      if (this.library) this.library.render();
+    }
+
+    onDeckState(deck) {
+      const pfl = document.querySelector('[data-act="pfl-' + deck.id + '"]');
+      if (pfl) pfl.classList.toggle('on', !!deck.cueOn);
+    }
+
+    /* --------------------------------------------------------------- chrome */
+
+    updateAudioState() {
+      const el = document.getElementById('audio-state');
+      if (!el) return;
+      const ctx = this.engine.ctx;
+      if (ctx && ctx.state === 'running') {
+        el.classList.add('live');
+        el.textContent = Math.round(ctx.sampleRate / 1000) + ' kHz · ' + this.engine.latencyMs + ' ms';
+      } else {
+        el.classList.remove('live');
+        el.textContent = 'audio suspended — click anywhere';
+      }
+      if (this.recording && this._recStart) {
+        const btn = document.getElementById('btn-record');
+        if (btn) btn.textContent = '■ ' + U.fmtShort((performance.now() - this._recStart) / 1000);
+      }
+    }
+
+    openModal(title, html) {
+      document.getElementById('modal-title').textContent = title;
+      document.getElementById('modal-body').innerHTML = html;
+      document.getElementById('modal').classList.add('show');
+    }
+
+    closeModal() {
+      document.getElementById('modal').classList.remove('show');
+    }
+
+    openHelp() {
+      const rows = [
+        ['Space', 'Play / pause the focused deck'],
+        ['A / B', 'Focus deck A or B'],
+        ['1 – 8', 'Trigger hot cue on the focused deck'],
+        ['Shift + 1 – 8', 'Clear that hot cue'],
+        ['Q / P', 'Play / pause deck A / deck B'],
+        ['Z / ÷', 'Cue deck A / deck B'],
+        ['S', 'Sync the focused deck to the other'],
+        ['L / Shift+L', '1-beat loop / exit loop'],
+        ['K', 'Toggle keylock (master tempo)'],
+        ['← / →', 'Jump 4 beats back / forward'],
+        ['↑ / ↓', 'Nudge tempo ±0.2 %'],
+        ['C', 'Slam the crossfader to the other side'],
+        ['R', 'Start / stop recording'],
+        ['Click a remix pad', 'Fire it, click it again to stop'],
+        ['Shift + click a pad', 'Clear that pad'],
+        ['Esc', 'Close this panel'],
+      ];
+      this.openModal(
+        'Console guide',
+        '<h3>Keyboard</h3><div class="kbd-grid">' +
+          rows.map((r) => '<div><span>' + r[1] + '</span><b>' + r[0] + '</b></div>').join('') +
+          '</div>' +
+          '<h3>How it works</h3>' +
+          '<ul>' +
+          '<li><b>Import</b> audio files (or drop them anywhere) — each track is decoded, analysed for a waveform and tempo, and added to the library.</li>' +
+          '<li><b>Load</b> a track to A or B from the library, then hit play. <b>SYNC</b> matches tempo and beat phase to the other deck.</li>' +
+          '<li><b>Tempo</b>: the pitch fader changes speed like a turntable; <b>KEY</b> turns on master tempo, which shifts pitch back so the key stays put.</li>' +
+          '<li><b>Jog</b>: drag the wheel up or down to grab and scratch the waveform, exactly like holding a platter.</li>' +
+          '<li><b>Loops</b> are beat-length and quantised to the grid. <b>IN</b>/<b>OUT</b> set a manual loop.</li>' +
+          '<li><b>Recording</b> captures the master output (post-limiter) and saves a 16-bit WAV.</li>' +
+          '<li><b>MIDI</b>: open the MIDI panel, switch on LEARN, then click a knob, fader or pad and move a control on your device.</li>' +
+          '<li><b>Remix pads</b> take any audio file or a track dragged from the library. A click fires a pad, a second click stops it, ' +
+          '<b>LOOP</b> keeps it running, <b>LAYER</b> lets pads stack (off = one pad at a time) and <b>STOP</b> clears them all.</li>' +
+          '<li><b>FOLDER</b> scans a whole music folder, subfolders included, and adds every audio file to the library.</li>' +
+          '</ul>' +
+          '<h3>Known limits</h3>' +
+          '<p>Cue/PFL monitoring shares the master output, so use headphones with SPLIT CUE to hear the cue bus on the left ear. ' +
+          'Library state is per-session: browsers cannot re-read local files after a reload, though cue points and BPM are remembered per file. ' +
+          'Tempo changes are turntable-style by default; keylock is a granular shifter and can add slight artefacts at large tempo jumps.</p>' +
+          '<p>Effects: DELAY, REVERB, FLANGER, PHASER, CRUSH, STUTTER. Drag a knob vertically, shift-drag for fine control, double-click to reset.</p>'
+      );
+    }
+
+    openMidi() {
+      const midi = this.midi;
+      const devRow = (d, kind) =>
+        '<div class="midi-dev"><span class="dot ' + (midi.status === 'denied' ? '' : 'on') + '"></span>' +
+        (d.name || kind) + '<span class="midi-io">' + kind + '</span></div>';
+      const deviceRows =
+        (midi.inputs.length ? midi.inputs.map((d) => devRow(d, 'IN')).join('') : '') +
+        (midi.outputs.length ? midi.outputs.map((d) => devRow(d, 'OUT')).join('') : '');
+      const devices = deviceRows || '<div class="midi-dev"><span class="dot"></span>no devices</div>';
+      const mapRows = Object.keys(midi.map)
+        .sort()
+        .map(
+          (key) =>
+            '<div class="map-row"><b>' + key + '</b><span>' + midi.map[key] +
+            '</span><button class="chip tiny" data-unbind="' + key + '">×</button></div>'
+        )
+        .join('');
+      const log = midi.log.length ? midi.log.slice(0, 30).join('\n') : 'no messages yet';
+
+      this.openModal(
+        'MIDI controllers',
+        '<p class="midi-status ' + midi.status + '">' + midi.statusText() + '</p>' +
+          '<p>Messages received: <b>' + midi.messageCount + '</b>' +
+          (midi.lastMessageAt ? ' · last ' + Math.round(performance.now() - midi.lastMessageAt) + ' ms ago' : '') + '</p>' +
+          '<h3>Devices</h3><div class="midi-list">' + devices + '</div>' +
+          '<h3>Mapping</h3>' +
+          '<p>Turn LEARN on, click any knob, fader or pad in the console, then move that control on your device. ' +
+          'Bindings are saved in this browser. LOAD PRESET maps a generic 8-pad controller (notes 36–51) plus CC 1/2 to filters, ' +
+          'CC 4/5 to channel faders, CC 7 to the crossfader and CC 8 to master.</p>' +
+          '<div class="midi-actions">' +
+          '<button class="chip' + (this.midiLearnMode ? ' on' : '') + '" id="midi-learn">' +
+          (this.midiLearnMode ? 'LEARN ON' : 'LEARN OFF') + '</button>' +
+          '<button class="chip' + (midi.feedback ? ' on' : '') + '" id="midi-feedback">LED ' +
+          (midi.feedback ? 'ON' : 'OFF') + '</button>' +
+          '<button class="chip" id="midi-defaults">LOAD PRESET</button>' +
+          '<button class="chip" id="midi-clear">CLEAR</button>' +
+          '</div>' +
+          '<p id="learn-status">' +
+          (midi.learnTarget ? 'Waiting for a control → ' + midi.learnTarget.action : 'No control armed.') +
+          '</p>' +
+          '<div class="midi-map">' + (mapRows || '<p>No bindings yet.</p>') + '</div>' +
+          '<h3>Incoming</h3><div class="midi-log">' + log + '</div>'
+      );
+
+      const on = (id, fn) => {
+        const b = document.getElementById(id);
+        if (b) b.addEventListener('click', fn);
+      };
+      on('midi-learn', () => {
+        this.midiLearnMode = !this.midiLearnMode;
+        this.openMidi();
+      });
+      on('midi-feedback', () => {
+        midi.feedback = !midi.feedback;
+        U.store.set('midiFeedback', midi.feedback);
+        this.openMidi();
+      });
+      on('midi-defaults', () => {
+        midi.applyDefaults();
+        U.toast('Preset loaded: 16 pads + 6 continuous controls', 'ok');
+        this.openMidi();
+      });
+      on('midi-clear', () => {
+        midi.clearAll();
+        U.toast('MIDI bindings cleared');
+        this.openMidi();
+      });
+      U.$$('[data-unbind]', document.getElementById('modal-body')).forEach((btn) => {
+        btn.addEventListener('click', () => {
+          midi.unbind(btn.dataset.unbind);
+          this.openMidi();
+        });
+      });
+    }
+
+    onMidiChange() {
+      if (document.getElementById('modal').classList.contains('show') && document.getElementById('modal-title').textContent === 'MIDI controllers') {
+        this.openMidi();
+      }
+    }
+
+    /* -------------------------------------------------------------- global */
+
+    bindGlobal() {
+      const resume = () => this.engine.resume();
+      window.addEventListener('pointerdown', resume);
+      window.addEventListener('keydown', resume);
+
+      // MIDI learn capture
+      document.addEventListener(
+        'click',
+        (e) => {
+          if (!this.midiLearnMode) return;
+          const el = e.target.closest('[data-midi]');
+          if (!el) return;
+          e.preventDefault();
+          e.stopPropagation();
+          this.midi.learn(el, el.dataset.midi);
+          const status = document.getElementById('learn-status');
+          if (status) status.textContent = 'Waiting for: ' + el.dataset.midi;
+        },
+        true
+      );
+
+      // keyboard
+      window.addEventListener('keydown', (e) => {
+        if (e.target && /input|select|textarea/i.test(e.target.tagName)) return;
+        if (e.metaKey || e.ctrlKey || e.altKey) return;
+        const deck = this.decks[this.activeDeck];
+        const other = this.other(deck);
+        let handled = true;
+        const code = e.code;
+
+        if (code === 'Space') {
+          deck.toggle();
+        } else if (code === 'KeyQ') {
+          this.decks.A.toggle();
+        } else if (code === 'KeyP') {
+          this.decks.B.toggle();
+        } else if (code === 'KeyZ') {
+          this.cuePressed(this.decks.A);
+        } else if (code === 'KeyS') {
+          deck.syncTo(other);
+        } else if (code === 'KeyL') {
+          if (e.shiftKey) deck.exitLoop();
+          else deck.loopBeats(1);
+        } else if (code === 'KeyK') {
+          deck.setKeylock(!deck.keylock);
+        } else if (code === 'KeyC') {
+          this.setCrossfader(this.crossfaderValue < 0.5 ? 1 : 0);
+          if (this.xfader) this.xfader.set(this.crossfaderValue, true);
+        } else if (code === 'KeyR') {
+          this.toggleRecord();
+        } else if (code === 'KeyA') {
+          this.setActiveDeck('A');
+        } else if (code === 'KeyB') {
+          this.setActiveDeck('B');
+        } else if (/^Digit[1-8]$/.test(code)) {
+          const i = Number(code.slice(5)) - 1;
+          if (e.shiftKey) deck.clearHotcue(i);
+          else deck.triggerHotcue(i);
+        } else if (code === 'ArrowLeft') {
+          deck.seekBeats(e.shiftKey ? -16 : -4);
+        } else if (code === 'ArrowRight') {
+          deck.seekBeats(e.shiftKey ? 16 : 4);
+        } else if (code === 'ArrowUp') {
+          deck.setPitchPct(deck.pitchPct + 0.2);
+        } else if (code === 'ArrowDown') {
+          deck.setPitchPct(deck.pitchPct - 0.2);
+        } else if (code === 'Slash') {
+          this.cuePressed(this.decks.B);
+        } else if (code === 'Escape') {
+          this.closeModal();
+        } else {
+          handled = false;
+        }
+        if (handled) e.preventDefault();
+      });
+
+      // File drops. Pads and decks take their own drops; everything else lands in the
+      // library, and the full-window overlay only appears over empty console space.
+      const overlay = document.getElementById('drop-overlay');
+      const hasFiles = (e) => e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files');
+      const hasTrack = (e) =>
+        e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('application/x-tdj-track');
+      const ownsDrop = (t) => !!(t && t.closest && t.closest('.spad, .deck'));
+      const quietZone = (t) => !!(t && t.closest && t.closest('.spad, .deck, .library'));
+
+      window.addEventListener('dragover', (e) => {
+        if (!hasFiles(e)) return;
+        e.preventDefault();
+        try {
+          e.dataTransfer.dropEffect = 'copy';
+        } catch (err) {}
+        overlay.classList.toggle('show', !quietZone(e.target));
+      });
+      window.addEventListener('dragleave', (e) => {
+        if (!e.relatedTarget) overlay.classList.remove('show');
+      });
+      window.addEventListener('drop', (e) => {
+        overlay.classList.remove('show');
+        if (!hasFiles(e) || hasTrack(e) || ownsDrop(e.target)) return;
+        e.preventDefault();
+        DJ.Library.collectDrop(e.dataTransfer)
+          .then((files) => {
+            if (files.length) this.library.addFiles(files);
+            else U.toast('No audio or video in that drop', 'bad');
+          })
+          .catch(() => U.toast('Could not read that drop', 'bad'));
+      });
+
+      // keep canvases crisp
+      let resizeTimer = 0;
+      window.addEventListener('resize', () => {
+        clearTimeout(resizeTimer);
+        resizeTimer = setTimeout(() => {
+          ['A', 'B'].forEach((id) => {
+            const deck = this.decks[id];
+            if (!deck || !deck.ui) return;
+            deck.ui.waveOverview.resize();
+            deck.ui.waveZoom.resize();
+            if (deck.ui.meter) deck.ui.meter.resize();
+          });
+          if (this.masterMeter) this.masterMeter.resize();
+        }, 120);
+      });
+    }
+  }
+
+  // Every audio file below a picked folder handle, subfolders included.
+  // Every file carries its path inside the folder, so a restored library row can
+  // find its file again through the remembered directory handle.
+  async function filesFromDirectory(dir, out, depth, prefix) {
+    out = out || [];
+    const base = prefix ? prefix + '/' : '';
+    if (!dir || depth > 8 || out.length > 4000) return out;
+    for await (const handle of dir.values()) {
+      if (handle.kind === 'file') {
+        try {
+          const file = await handle.getFile();
+          file.rel = base + file.name;
+          out.push(file);
+        } catch (err) {}
+      } else if (handle.kind === 'directory') {
+        await filesFromDirectory(handle, out, depth + 1, base + handle.name);
+      }
+    }
+    return out;
+  }
+
+  window.addEventListener('DOMContentLoaded', () => {
+    const app = new App();
+    window.djApp = app;
+    app.init();
+  });
+
+  DJ.App = App;
+})();
