@@ -254,14 +254,10 @@
       this.filterHP.connect(this.fx.input);
       this.fx.output.connect(this.chGain);
       this.chGain.connect(this.xfGain);
-      // PFL assignment: a cued deck leaves the master here so it is heard in the
-      // headphones only - while the cue bus really is leaving somewhere else, as
-      // setCue()/_applyAssign() decide.
-      this.assignGain = ctx.createGain();
-      this.assignGain.gain.value = 1;
+      // PFL never takes a deck out of the master: cueing is a listen-only tap,
+      // so the room keeps hearing exactly what the faders and crossfader say.
       this.xfGain.connect(this.fadeFx.input);
-      this.fadeFx.output.connect(this.assignGain);
-      this.assignGain.connect(this.engine.masterIn);
+      this.fadeFx.output.connect(this.engine.masterIn);
       // PFL/cue is tapped before the channel fader, like a real mixer: a deck that
       // is faded out still plays in the headphones, which is the whole point of
       // cueing the next track before you bring it in.
@@ -847,21 +843,11 @@
     setCue(on) {
       this.cueOn = !!on;
       const t = this.engine.ctx.currentTime;
+      // The cue send is tapped ahead of the channel fader and the crossfader, so
+      // a deck that is faded out - or sitting on the far side of the crossfader -
+      // still plays in the headphones, while the main output is left alone.
       this.cueSend.gain.setTargetAtTime(on ? 1 : 0, t, 0.02);
-      this._applyAssign(t);
       this.app.onDeckState(this);
-    }
-
-    // A cued deck is taken out of the master, so cueing does not double the deck
-    // into the room - it moves it to the headphones. It only leaves the master
-    // when the cue bus has somewhere else to go (its own output, or split cue on
-    // the shared one); with nowhere to go, dropping it would just silence it.
-    _applyAssign(t) {
-      if (!this.assignGain) return;
-      const eng = this.engine;
-      const cueLeaves = !!eng.cueDeviceId || !!eng.splitCue;
-      const g = this.cueOn && cueLeaves ? 0 : 1;
-      this.assignGain.gain.setTargetAtTime(g, t == null ? eng.ctx.currentTime : t, 0.02);
     }
 
     // Knob position -> band gain. The centre detent is 0 dB, the far left kills

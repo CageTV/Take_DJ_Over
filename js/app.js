@@ -117,7 +117,6 @@
       this._lastText = 0;
       this._pickerTarget = null;
       this._outputCount = 0;
-      this._splitManual = false;
       this._devTimer = 0;
       this.filterLowMode = false;
       this.fadeFxOn = false;
@@ -991,20 +990,21 @@
     togglePfl(deck) {
       deck.setCue(!deck.cueOn);
       if (deck.ui.pfl) deck.ui.pfl.classList.toggle('on', !!deck.cueOn);
-      // One output only means the cue bus has nowhere of its own to go, so split
-      // cue comes on with the press and the cued deck is heard in one ear instead
-      // of going quiet. With a chosen output the deck leaves the master for it.
-      const auto = this.autoSplitCue();
-      if (deck.cueOn && !this.engine.cueDeviceId && !this.engine.splitCue) {
+      // PFL is a listen-only tap. The deck keeps playing in the main output
+      // wherever its channel fader and the crossfader put it, and the cue copy
+      // leaves on its own output - so cueing can never make the room louder or
+      // bring in a deck the crossfader has faded out.
+      const eng = this.engine;
+      if (deck.cueOn && !eng.cueDeviceId && !eng.splitCue) {
         U.toast(
-          'Deck ' + deck.id + ' cued with no cue output to play on — press SPLIT CUE to hear it in one ear, ' +
-            'or plug in a second output and pick it under CANS',
+          'Deck ' + deck.id + ' is in the cue bus but nothing is playing it — pick an output under CANS ' +
+            '(the controller headphone jack is not a device Windows gives the browser), or press SPLIT CUE to hear it in one ear',
           'bad'
         );
-      } else if (deck.cueOn && auto && !this._autoSplitTold) {
-        this._autoSplitTold = true;
+      } else if (deck.cueOn) {
         U.toast(
-          'Deck ' + deck.id + ' cued — SPLIT CUE on: deck ' + deck.id + ' in the left ear, the mix in the right',
+          'Deck ' + deck.id + ' cued — ' +
+            (eng.cueDeviceId ? 'headphones only, main untouched' : 'left ear, mix in the right (split cue)'),
           'ok'
         );
       }
@@ -1069,15 +1069,15 @@
         return;
       }
       this._outputCount = outputs.length;
-      // One output means the cue bus has nowhere of its own to go. The count is
-      // what lets a cued deck leave the master without falling silent.
-      this.autoSplitCue();
+      // The count only says whether the cue bus has anywhere of its own to go.
+      // A cued deck never leaves the master either way.
       const named = outputs.filter((d) => d.label);
       const list = outputs.map((d, i) => d.label || 'output ' + (i + 1) + ' (name hidden)');
       const sink = typeof document.createElement('audio').setSinkId === 'function';
       const controller = outputs.find((d) => /numark|mixtrack|usb audio device/i.test(d.label || ''));
       const parts = [
         'audio: ' + outputs.length + ' output(s)' + (list.length ? ': ' + list.join(' | ') : ' (none reported)'),
+        'web audio channels on this output: ' + (this.engine.ctx ? this.engine.ctx.destination.maxChannelCount : 0),
         'cue to a chosen output: ' + (sink ? 'available' : 'NOT available in this browser'),
       ];
       if (controller) parts.push('controller interface visible as its own output: ' + controller.label);
@@ -1353,12 +1353,15 @@
           U.toast('Cue is already on ' + (this.engine.cueDeviceLabel || 'the headphone output') + ' — split cue only applies to the shared output', 'bad');
           return;
         }
-        // Switching it on by hand pins it against the automatic switch; switching
-        // it off by hand leaves the automatic fallback free to help on the next PFL.
-        this._splitManual = this.engine.splitCue ? false : true;
         this.setSplitCue(!this.engine.splitCue);
+        U.toast(
+          this.engine.splitCue
+            ? 'SPLIT CUE on — PFL in the left ear, the mix in the right. Switch it off for a full stereo main.'
+            : 'SPLIT CUE off — the main output is whole stereo again',
+          'ok'
+        );
         if (!this.engine.splitCue && this.cueWanted()) {
-          U.toast('SPLIT CUE off — a cued deck has nowhere to play now', 'bad');
+          U.toast('PFL is still on, but with no cue output it can only be heard through SPLIT CUE', 'bad');
         }
       });
       document.getElementById('btn-cans').addEventListener('click', () => this.openHeadphones());
@@ -2151,21 +2154,24 @@
         'Headphone output',
         '<p>' +
           (routed
-            ? 'Cue bus on <b>' + esc(eng.cueDeviceLabel || 'a separate output') + '</b> — PFL is heard in the headphones only.'
-            : 'No separate headphone output is chosen. With one output the console switches SPLIT CUE on by itself when you press PFL, so a cued deck plays in one ear; with a second output, pick it below and a cued deck leaves the master and plays there only.') +
+            ? 'Cue bus on <b>' + esc(eng.cueDeviceLabel || 'a separate output') + '</b> — PFL is heard there only, and the main output is left exactly as the faders and crossfader have it.'
+            : 'No cue output is chosen, so PFL has nowhere to play. Pick one below and every deck you cue is heard there, while the main output keeps playing the mix.') +
           '</p>' +
-          '<p>With a separate cue output you can hold a deck in the headphones while the crossfader sits at the other side, ' +
-          'set its cue and time it, then fade it in. PFL is tapped before the channel fader, so the faded-out deck still comes through.</p>' +
+          '<p>That is what lets you hold a deck in the headphones while the crossfader sits at the other side, set its cue, ' +
+          'time it, then fade it in. PFL is tapped before the channel fader and before the crossfader, so a faded-out deck still comes through.</p>' +
+          '<p><b>The controller headphone jack cannot be used by a browser.</b> The Mixtrack Go is a single USB sound card with four ' +
+          'channels — 1-2 on the main jack, 3-4 on the headphone jack — and Windows hands the browser one stereo device, which Chrome caps at ' +
+          (eng.ctx ? eng.ctx.destination.maxChannelCount : 2) + ' channels. Everything the app plays goes out on 1-2, so the H socket stays silent whatever PFL does. ' +
+          'Serato and VirtualDJ drive that jack because they open the card directly. Leave the controller on the main output and give the headphones ' +
+          'a second output — a USB headset, or the PC headphone socket.</p>' +
           (outs.length <= 1
-            ? '<p><b>One output only:</b> Windows is reporting a single output to the browser, so the main and headphone sockets on the controller ' +
-              'are one stereo stream and the app cannot split them. Pressing PFL switches SPLIT CUE on by itself, so the cued deck plays in the left ear ' +
-              'and the mix stays in the right. Plug the headphones into a second output - a USB headset, or the PC headphone jack - and pick it here for ' +
-              'real headphone cueing, with the master in both ears.</p>'
+            ? '<p><b>One output right now:</b> plug the headphones into a second output so Windows adds a device, then press SHOW OUTPUTS below. ' +
+              'Until then the only monitor is SPLIT CUE, which puts the mix in the right ear and PFL in the left on the main output itself.</p>'
             : '') +
           (canPick
             ? '<div class="midi-actions"><button class="chip" id="cans-pick">PICK OUTPUT…</button></div>'
             : needReveal
-              ? '<div class="midi-actions"><button class="chip" id="cans-reveal">REVEAL OUTPUTS…</button></div>'
+              ? '<div class="midi-actions"><button class="chip" id="cans-reveal">SHOW OUTPUTS…</button></div>'
               : '') +
           '<h3>Outputs</h3><div class="midi-actions">' +
           (rows || '<p>No separate outputs are listed. Plug the controller in, then use PICK OUTPUT…</p>') +
@@ -2211,13 +2217,9 @@
       }
       this.syncCueChip();
       // A chosen output is the normal route: the cue bus leaves on that device,
-      // so split cue is not needed and goes off. Back on the shared output, the
-      // automatic split is re-armed so a cued deck stays audible.
-      this._splitManual = false;
+      // so split cue is not needed and goes off.
       this.engine.setSplitCue(false);
       this.syncSplitChip();
-      if (!id) this.autoSplitCue();
-      this.applyCueAssign();
       this.closeModal();
       U.toast(
         id
@@ -2227,39 +2229,18 @@
       );
     }
 
-    // Whether a cued deck leaves the master depends on where the cue bus is
-    // going, so both decks re-run their assignment whenever that changes.
-    applyCueAssign() {
-      ['A', 'B'].forEach((id) => {
-        const deck = this.decks[id];
-        if (deck) deck._applyAssign();
-      });
-    }
-
     // True while at least one deck is held on PFL.
     cueWanted() {
       return !!((this.decks.A && this.decks.A.cueOn) || (this.decks.B && this.decks.B.cueOn));
     }
 
-    // Windows hands a single-interface controller to the browser as one output,
-    // so its main and headphone sockets are the same stereo stream and the cue
-    // bus has nowhere of its own to go. Split cue then switches on by itself:
-    // the cued deck plays in the left ear and the mix stays in the right. It goes
-    // off with the last PFL release, so the master is stereo whenever nothing is
-    // cued. A chosen output takes over as the normal route.
-    autoSplitCue() {
-      if (this._splitManual) return false;
-      const eng = this.engine;
-      const on = this.cueWanted() && !eng.cueDeviceId && (this._outputCount | 0) <= 1;
-      if (!!eng.splitCue === on) return false;
-      this.setSplitCue(on);
-      return true;
-    }
-
+    // Split cue is always a choice, never automatic: it is the only way to hear
+    // PFL on a single stereo output, and it costs the main output a channel, so
+    // switching it on behind the user's back is what made PFL feel like a volume
+    // boost instead of a listen.
     setSplitCue(on) {
       this.engine.setSplitCue(on);
       this.syncSplitChip();
-      this.applyCueAssign();
     }
 
     syncSplitChip() {
@@ -2268,8 +2249,8 @@
       const on = !!this.engine.splitCue;
       btn.classList.toggle('on', on);
       btn.title = on
-        ? 'Split cue on — the mix in the right ear, the cue bus (PFL) in the left'
-        : 'Split cue: mix to the right ear, cue bus to the left — switches on by itself when there is only one output';
+        ? 'Split cue on — the mix in the right ear, the cue bus (PFL) in the left. Only useful with the headphones on the main output'
+        : 'Split cue: put the mix in the right ear and PFL in the left, for headphones plugged into the main output';
     }
 
     // Plugging a headset in adds an output and the browser says so here. The
@@ -2290,7 +2271,7 @@
       btn.classList.toggle('on', on);
       btn.title = on
         ? 'Cue bus is on ' + (this.engine.cueDeviceLabel || 'a separate output') + ' — click to change'
-        : 'Send the PFL/cue bus to the controller headphone output';
+        : 'Choose the output that plays PFL — a second device, since the controller headphone jack is not one';
     }
 
     openHelp() {

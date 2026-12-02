@@ -14,7 +14,7 @@ The zip carries its own Node runtime and its own ffmpeg, so nothing has to be in
 
 **Decks**
 - Two decks with jog-wheel scratching, pitch fader, master tempo (keylock), 8 hot cues, loops (in/out, half, double), the Go's Loops GO pads in three banks (SMALL 1/8–1, NORMAL 1–8, LARGE 8–64 beats), its PadFX GO page (BEATGRID, ECHO 1/2, PHASER 16 and FLANGER 8, with LOOP ROLL 1/2, ECHO OUT, BRAKESTART and SCALEDOWN under SHIFT; tap to latch, hold to apply while held) and its Stems+FX page (pads pull vocals, melody, bass and drums; SHIFT puts Vocal Echo, Vocal Reverb, Instrument BeatGrid and Instrument Echo on one stem only), quantise, SYNC, and an 8-beat AUTO MIX.
-- Split cue (mix to one ear, cue bus to the other), which switches on by itself when the machine reports one output, per-channel trim, 3-band EQ, filter, a crossfader Fade FX (echo, reverb, flanger, crush) that works the deck the fader is leaving, and effects.
+- PFL is a pre-fader, pre-crossfader listen: cueing a deck never changes the main output, so the crossfader stays king. The cue bus plays on an output you pick under **CANS** (a USB headset or the PC headphone socket). The controller headphone jack cannot be used from a browser: the Mixtrack Go is one 4-channel USB sound card (1-2 main, 3-4 headphones) and Chrome only writes channels 1-2. Split cue (PFL in the left ear, the mix in the right) is there for headphones plugged into the main output, per-channel trim, 3-band EQ, filter, a crossfader Fade FX (echo, reverb, flanger, crush) that works the deck the fader is leaving, and effects.
 - Waveform overview and a zoomed beat view, tap tempo, and beat-grid nudging.
 
 **Library**

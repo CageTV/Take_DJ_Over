@@ -51,12 +51,12 @@
       this.cueGain = ctx.createGain();
       this.cueGain.gain.value = Math.pow(this.cueLevel, 2);
       this.cuePan = ctx.createStereoPanner();
-      // The cue bus leaves the app two ways: to the chosen headphone output, or —
-      // when none is chosen — folded into the master so SPLIT CUE can put it in
-      // one ear. With a real output chosen the master gets none of it, so PFL is
-      // heard only in the headphones.
+      // The cue bus leaves the app two ways: to the chosen output, or — only
+      // while SPLIT CUE is switched on by hand — folded into the master so it
+      // lands in one ear. Silent by default: PFL must never add itself to the
+      // main output, which is what made cueing sound like a volume boost.
       this.cueToMaster = ctx.createGain();
-      this.cueToMaster.gain.value = 1;
+      this.cueToMaster.gain.value = 0;
       this.cueStream = ctx.createMediaStreamDestination();
 
       this.masterIn.connect(this.masterGain);
@@ -95,6 +95,7 @@
         console.warn('[engine] recorder worklet unavailable:', err && err.message);
       }
 
+      this._routeCue(false);
       this.ready = true;
       return this;
     }
@@ -202,11 +203,17 @@
       this.cueToDevice = !!toDevice;
       if (!this.ctx) return;
       const t = this.ctx.currentTime;
-      this.cueToMaster.gain.setTargetAtTime(toDevice ? 0 : 1, t, 0.02);
+      // PFL never joins the master by itself. The cue only reaches the main
+      // output when SPLIT CUE is switched on by hand, which is a monitoring
+      // choice of its own: the mix goes to one ear and the cue to the other.
+      // Left automatic, folding cue into master is what made a cued deck appear
+      // in the room at full level, ignoring the crossfader.
+      const split = !toDevice && !!this.splitCue;
+      this.cueToMaster.gain.setTargetAtTime(split ? 1 : 0, t, 0.02);
       // Split cue only makes sense on a shared output: master hard right, cue
       // hard left. A dedicated cue output stays centred and split is ignored.
-      this.masterPan.pan.setTargetAtTime(toDevice ? 0 : this.splitCue ? 1 : 0, t, 0.02);
-      this.cuePan.pan.setTargetAtTime(!toDevice && this.splitCue ? -1 : 0, t, 0.02);
+      this.masterPan.pan.setTargetAtTime(split ? 1 : 0, t, 0.02);
+      this.cuePan.pan.setTargetAtTime(split ? -1 : 0, t, 0.02);
     }
 
     // ------------------------------------------------------------ recording
