@@ -995,16 +995,20 @@
       // leaves on its own output - so cueing can never make the room louder or
       // bring in a deck the crossfader has faded out.
       const eng = this.engine;
-      if (deck.cueOn && !eng.cueDeviceId && !eng.splitCue) {
+      if (deck.cueOn && !eng.cueDeviceId && !eng.cueJack && !eng.splitCue) {
         U.toast(
-          'Deck ' + deck.id + ' is in the cue bus but nothing is playing it — pick an output under CANS ' +
-            '(the controller headphone jack is not a device Windows gives the browser), or press SPLIT CUE to hear it in one ear',
+          'Deck ' + deck.id + ' is in the cue bus but nothing is playing it — open the controller jack under CANS ' +
+            '(Windows has to give the card four channels), pick another output there, or press SPLIT CUE to monitor in one ear',
           'bad'
         );
       } else if (deck.cueOn) {
         U.toast(
           'Deck ' + deck.id + ' cued — ' +
-            (eng.cueDeviceId ? 'headphones only, main untouched' : 'left ear, mix in the right (split cue)'),
+            (eng.cueJack && !eng.cueDeviceId
+              ? 'controller headphone jack only, the main jack keeps the crossfader'
+              : eng.cueDeviceId
+                ? 'headphones only, main untouched'
+                : 'left ear, mix in the right (split cue)'),
           'ok'
         );
       }
@@ -1078,6 +1082,7 @@
       const parts = [
         'audio: ' + outputs.length + ' output(s)' + (list.length ? ': ' + list.join(' | ') : ' (none reported)'),
         'web audio channels on this output: ' + (this.engine.ctx ? this.engine.ctx.destination.maxChannelCount : 0),
+        'controller jack (master 1-2, cue 3-4): ' + (this.engine.cueJack ? 'active' : 'not offered by Windows'),
         'cue to a chosen output: ' + (sink ? 'available' : 'NOT available in this browser'),
       ];
       if (controller) parts.push('controller interface visible as its own output: ' + controller.label);
@@ -1351,6 +1356,10 @@
       document.getElementById('btn-split').addEventListener('click', () => {
         if (this.engine.cueDeviceId) {
           U.toast('Cue is already on ' + (this.engine.cueDeviceLabel || 'the headphone output') + ' — split cue only applies to the shared output', 'bad');
+          return;
+        }
+        if (this.engine.cueJack) {
+          U.toast('The controller headphone jack is carrying PFL already — split cue is not needed', 'ok');
           return;
         }
         this.setSplitCue(!this.engine.splitCue);
@@ -2135,6 +2144,7 @@
       const esc = (s) =>
         String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
       const routed = !!eng.cueDeviceId;
+      const jack = !!eng.cueJack;
       const rows = outs
         .filter((d) => d.deviceId && d.deviceId !== 'default' && d.deviceId !== 'communications')
         .map(
@@ -2153,21 +2163,28 @@
       this.openModal(
         'Headphone output',
         '<p>' +
-          (routed
-            ? 'Cue bus on <b>' + esc(eng.cueDeviceLabel || 'a separate output') + '</b> — PFL is heard there only, and the main output is left exactly as the faders and crossfader have it.'
-            : 'No cue output is chosen, so PFL has nowhere to play. Pick one below and every deck you cue is heard there, while the main output keeps playing the mix.') +
+          (jack
+            ? 'Cue is on the <b>controller headphone jack</b> — PFL is in the H socket only, and the main output keeps exactly what the faders and crossfader say.'
+            : routed
+              ? 'Cue bus on <b>' + esc(eng.cueDeviceLabel || 'a separate output') + '</b> — PFL is heard there only, and the main output is left exactly as the faders and crossfader have it.'
+              : 'No cue output is chosen, so PFL has nowhere to play. Pick one below and every deck you cue is heard there, while the main output keeps playing the mix.') +
           '</p>' +
           '<p>That is what lets you hold a deck in the headphones while the crossfader sits at the other side, set its cue, ' +
           'time it, then fade it in. PFL is tapped before the channel fader and before the crossfader, so a faded-out deck still comes through.</p>' +
-          '<p><b>The controller headphone jack cannot be used by a browser.</b> The Mixtrack Go is a single USB sound card with four ' +
-          'channels — 1-2 on the main jack, 3-4 on the headphone jack — and Windows hands the browser one stereo device, which Chrome caps at ' +
-          (eng.ctx ? eng.ctx.destination.maxChannelCount : 2) + ' channels. Everything the app plays goes out on 1-2, so the H socket stays silent whatever PFL does. ' +
-          'Serato and VirtualDJ drive that jack because they open the card directly. Leave the controller on the main output and give the headphones ' +
-          'a second output — a USB headset, or the PC headphone socket.</p>' +
-          (outs.length <= 1
-            ? '<p><b>One output right now:</b> plug the headphones into a second output so Windows adds a device, then press SHOW OUTPUTS below. ' +
-              'Until then the only monitor is SPLIT CUE, which puts the mix in the right ear and PFL in the left on the main output itself.</p>'
+          (jack
+            ? '<p><b>Controller headphone jack: live.</b> Windows is giving the browser all four channels of the card, so the app sends the ' +
+              'master to 1-2 (M) and PFL to 3-4 (H) — the same split Mixxx, Open Jockey and Serato use. The CUE LEVEL knob on the board sets how loud ' +
+              'the headphones are, and nothing about PFL touches the main jack.</p>'
+            : '<p><b>Controller headphone jack: not open yet.</b> The card has four channels — 1-2 on M, 3-4 on H — but Windows is offering the ' +
+              'browser only ' + (eng.ctx ? eng.ctx.destination.maxChannelCount : 2) + ' of them, so the H socket stays silent. Open it by giving the device ' +
+              'four channels: Win+R → <b>mmsys.cpl</b> → Playback → the Mixtrack Go → right-click → <b>Configure</b> → Audio channels → ' +
+              '<b>Quadraphonic</b> → Next → Finish, then reload this app. Windows 11 hides that wizard from the normal sound panel, which is why ' +
+              'mmsys.cpl is needed. If Quadraphonic is not offered, the card is stereo-only in shared mode and the headphones need a second output.</p>') +
+          (outs.length <= 1 && !jack
+            ? '<p><b>One output right now:</b> the alternative is a second output for the headphones — a USB headset, or the PC socket. ' +
+              'SPLIT CUE is the last resort: it puts the mix in the right ear and PFL in the left on the main output itself.</p>'
             : '') +
+          (jack ? '' : '<div class="midi-actions"><button class="chip" id="cans-reload">RELOAD APP</button></div>') +
           (canPick
             ? '<div class="midi-actions"><button class="chip" id="cans-pick">PICK OUTPUT…</button></div>'
             : needReveal
@@ -2202,6 +2219,7 @@
         this.openHeadphones();
       });
       on('cans-off', () => this.routeCueDevice('', ''));
+      on('cans-reload', () => location.reload());
       U.$$('[data-cans]', document.getElementById('modal-body')).forEach((btn) => {
         btn.addEventListener('click', () => this.routeCueDevice(btn.dataset.cans, btn.textContent));
       });
@@ -2267,11 +2285,13 @@
     syncCueChip() {
       const btn = document.getElementById('btn-cans');
       if (!btn) return;
-      const on = !!this.engine.cueDeviceId;
+      const on = !!this.engine.cueDeviceId || !!this.engine.cueJack;
       btn.classList.toggle('on', on);
-      btn.title = on
-        ? 'Cue bus is on ' + (this.engine.cueDeviceLabel || 'a separate output') + ' — click to change'
-        : 'Choose the output that plays PFL — a second device, since the controller headphone jack is not one';
+      btn.title = this.engine.cueJack
+        ? 'Cue is on the controller headphone jack (card channels 3-4) — click to change'
+        : on
+          ? 'Cue bus is on ' + (this.engine.cueDeviceLabel || 'a separate output') + ' — click to change'
+          : 'Choose where PFL is heard — the controller jack if Windows offers four channels, or a second output';
     }
 
     openHelp() {

@@ -59,6 +59,30 @@
       this.cueToMaster.gain.value = 0;
       this.cueStream = ctx.createMediaStreamDestination();
 
+      // The controller's card is one device with two stereo pairs: 1-2 on the
+      // main jack and 3-4 on the headphone jack. That is how Mixxx, Open Jockey
+      // and Serato drive a controller's headphones. Windows usually hands the
+      // browser the first pair only, because the endpoint sits on a Stereo
+      // speaker layout and Chrome then reports two channels; set the device to
+      // Quadraphonic in mmsys.cpl and Chrome reports four, and the cue can leave
+      // on the card's own headphone pair with no second output at all.
+      this.cueJack = false;
+      this.cueMerge = null;
+      try {
+        const dest = ctx.destination;
+        if (dest.maxChannelCount >= 4) {
+          dest.channelCount = 4;
+          dest.channelCountMode = 'explicit';
+          this.cueJack = dest.channelCount === 4;
+        }
+      } catch (err) {
+        this.cueJack = false;
+      }
+      if (this.cueJack) {
+        this.cueMerge = ctx.createChannelMerger(4);
+        this.cueMerge.connect(ctx.destination);
+      }
+
       this.masterIn.connect(this.masterGain);
       this.masterGain.connect(this.masterPan);
       this.masterPan.connect(this.limiter);
@@ -68,10 +92,28 @@
       this.cuePan.connect(this.cueToMaster);
       this.cueToMaster.connect(this.limiter);
       this.cueGain.connect(this.cueStream);
+      if (this.cueMerge) {
+        // Cue takes the second pair, through its own gain so a separately
+        // chosen output can silence the card pair instead of doubling it.
+        this.cueSplit = ctx.createChannelSplitter(2);
+        this.cueJackGain = ctx.createGain();
+        this.cueJackGain.gain.value = 1;
+        this.cuePan.connect(this.cueSplit);
+        this.cueSplit.connect(this.cueJackGain, 0, 0);
+        this.cueSplit.connect(this.cueJackGain, 1, 1);
+        this.cueJackGain.connect(this.cueMerge, 0, 2);
+        this.cueJackGain.connect(this.cueMerge, 1, 3);
+      }
 
       this.limiter.connect(this.masterAnalyser);
-      this.masterAnalyser.connect(ctx.destination);
       this.masterAnalyser.connect(this.masterSplit);
+      if (this.cueMerge) {
+        // Master keeps the first pair of the card, the cue has the second.
+        this.masterSplit.connect(this.cueMerge, 0, 0);
+        this.masterSplit.connect(this.cueMerge, 1, 1);
+      } else {
+        this.masterAnalyser.connect(ctx.destination);
+      }
       this.masterSplit.connect(this.masterL, 0);
       this.masterSplit.connect(this.masterR, 1);
 
@@ -208,8 +250,13 @@
       // choice of its own: the mix goes to one ear and the cue to the other.
       // Left automatic, folding cue into master is what made a cued deck appear
       // in the room at full level, ignoring the crossfader.
-      const split = !toDevice && !!this.splitCue;
+      // The card's own headphone pair counts as a dedicated output: the cue is
+      // already leaving on it, so split cue is not wanted and folding it into
+      // the master would just double it.
+      const dedicated = !!toDevice || !!this.cueJack;
+      const split = !dedicated && !!this.splitCue;
       this.cueToMaster.gain.setTargetAtTime(split ? 1 : 0, t, 0.02);
+      if (this.cueJackGain) this.cueJackGain.gain.setTargetAtTime(toDevice ? 0 : 1, t, 0.02);
       // Split cue only makes sense on a shared output: master hard right, cue
       // hard left. A dedicated cue output stays centred and split is ignored.
       this.masterPan.pan.setTargetAtTime(split ? 1 : 0, t, 0.02);
