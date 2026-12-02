@@ -2156,12 +2156,16 @@
     }
 
     openModal(title, html) {
+      clearInterval(this._cansTimer);
+      this._cansTimer = null;
       document.getElementById('modal-title').textContent = title;
       document.getElementById('modal-body').innerHTML = html;
       document.getElementById('modal').classList.add('show');
     }
 
     closeModal() {
+      clearInterval(this._cansTimer);
+      this._cansTimer = null;
       document.getElementById('modal').classList.remove('show');
     }
 
@@ -2234,6 +2238,12 @@
               ? 'Cue bus on <b>' + esc(eng.cueDeviceLabel || 'a separate output') + '</b> — PFL is heard there only, and the main output is left exactly as the faders and crossfader have it.'
               : 'No cue output is chosen, so PFL has nowhere to play. Pick one below and every deck you cue is heard there, while the main output keeps playing the mix.') +
           '</p>' +
+          '<p class="cans-live" id="cans-live">reading the cue bus…</p>' +
+          (routed && jack
+            ? '<p><b>The card\'s headphone pair is muted while a second output is in use.</b> That is deliberate — PFL is heard ' +
+              'in one place only — but it is the usual reason a working jack goes quiet. ' +
+              '<button class="chip" id="cans-cardjack">USE THE CARD JACK</button></p>'
+            : '') +
           '<p>That is what lets you hold a deck in the headphones while the crossfader sits at the other side, set its cue, ' +
           'time it, then fade it in. PFL is tapped before the channel fader and before the crossfader, so a faded-out deck still comes through.</p>' +
           (jack
@@ -2299,6 +2309,29 @@
         this.openHeadphones();
       });
       on('cans-off', () => this.routeCueDevice('', ''));
+      on('cans-cardjack', () => this.routeCueDevice('', ''));
+      // A live reading of what the cue bus is producing: silence means the app is
+      // sending nothing (PFL off, cue gain down), audio means it is sending and the
+      // silence is downstream of the browser.
+      const live = document.getElementById('cans-live');
+      const paint = () => {
+        if (!live) return;
+        const db = eng.cueLevelDb();
+        const where = eng.cueDeviceId
+          ? 'your chosen output'
+          : eng.cueJack
+            ? 'the card pair ' + (eng.cueJackSwap ? '1-2' : '3-4')
+            : eng.splitCue
+              ? 'the left ear'
+              : 'nowhere yet — pick a route below';
+        live.textContent =
+          db < -70
+            ? 'Cue bus: silent. Press PFL on a deck and turn the CUE GAIN knob up — nothing is being sent to ' + where + '.'
+            : 'Cue bus: ' + db.toFixed(0) + ' dB → ' + where + '. If the headphones are still quiet, the fault is past the browser.';
+      };
+      paint();
+      clearInterval(this._cansTimer);
+      this._cansTimer = setInterval(paint, 250);
       on('cans-nojack', () => {
         this.engine.setCueJack(false);
         this.setSplitCue(true);

@@ -51,6 +51,13 @@
       this.cueGain = ctx.createGain();
       this.cueGain.gain.value = Math.pow(this.cueLevel, 2);
       this.cuePan = ctx.createStereoPanner();
+      // What the cue bus is producing, read without changing the signal. Silent
+      // here means PFL is off or the level is down and nothing is being sent;
+      // live audio here with nothing in the headphones means the fault is
+      // outside the app.
+      this.cueMeter = ctx.createAnalyser();
+      this.cueMeter.fftSize = 1024;
+      this.cuePan.connect(this.cueMeter);
       // The cue bus leaves the app two ways: to the chosen output, or — only
       // while SPLIT CUE is switched on by hand — folded into the master so it
       // lands in one ear. Silent by default: PFL must never add itself to the
@@ -127,6 +134,7 @@
       this.meterSink.connect(ctx.destination);
       this.masterL.connect(this.meterSink);
       this.masterR.connect(this.meterSink);
+      this.cueMeter.connect(this.meterSink);
 
       try {
         await ctx.audioWorklet.addModule('js/worklets/pitch-shift.js');
@@ -163,6 +171,17 @@
       const base = this.ctx.baseLatency || 0;
       const out = this.ctx.outputLatency || 0;
       return Math.round((base + out) * 1000);
+    }
+
+    // dBFS of the cue bus, as the headphones would receive it.
+    cueLevelDb() {
+      if (!this.cueMeter) return -120;
+      const buf = new Float32Array(this.cueMeter.fftSize);
+      this.cueMeter.getFloatTimeDomainData(buf);
+      let sum = 0;
+      for (let i = 0; i < buf.length; i++) sum += buf[i] * buf[i];
+      const rms = Math.sqrt(sum / buf.length);
+      return rms > 0 ? 20 * Math.log10(rms) : -120;
     }
 
     setMaster(v) {
