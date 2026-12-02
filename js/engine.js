@@ -14,6 +14,8 @@
       this.splitCue = false;
       this.cueDeviceId = '';
       this.cueDeviceLabel = '';
+      this.mainDeviceId = '';
+      this.mainDeviceLabel = '';
       this.cueEl = null;
       this.cueLevel = 0.75;
       this.masterLevel = 0.85;
@@ -204,6 +206,51 @@
     setSplitCue(on) {
       this.splitCue = !!on;
       this._routeCue(!!this.cueDeviceId);
+    }
+
+    /* ------------------------------------------------------ main output */
+
+    // The master leaves through the AudioContext, so it follows Windows' default
+    // device and no <audio> element can move it. setSinkId() moves the whole
+    // context: the mix goes to the chosen card while the cue keeps its own route.
+    // Without this, picking a desktop output anywhere changed nothing and the mix
+    // stayed on whatever Windows had made default.
+    async setMainDevice(id, label) {
+      const ctx = this.ctx;
+      if (!ctx) return false;
+      if (typeof ctx.setSinkId !== 'function') {
+        throw new Error('this browser cannot move the main output');
+      }
+      if (ctx.state !== 'running') {
+        try {
+          await ctx.resume();
+        } catch (err) {
+          /* the switch still applies once it runs */
+        }
+      }
+      await ctx.setSinkId(id || '');
+      this.mainDeviceId = id || '';
+      this.mainDeviceLabel = label || '';
+      U.store.set('mainDeviceId', this.mainDeviceId);
+      U.store.set('mainDeviceLabel', this.mainDeviceLabel);
+      // The device just chosen decides how many channels the master bus has. A
+      // two-channel card means the pair route cannot run here, so it is handed
+      // back to the stereo output instead of losing PFL in channels nobody reads.
+      let max = this.maxChannels;
+      try {
+        max = ctx.destination.maxChannelCount || max;
+      } catch (err) {
+        /* keep the previous reading */
+      }
+      this.maxChannels = max;
+      if (max < 4 && this.cueJack) this.setCueJack(false);
+      this._routeCue(!!this.cueDeviceId);
+      return true;
+    }
+
+    // Where the master is going now, as the browser sees it ('' = the default).
+    mainSink() {
+      return this.ctx ? this.ctx.sinkId || '' : '';
     }
 
     /* ------------------------------------------------------- cue output */

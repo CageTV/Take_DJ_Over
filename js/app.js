@@ -130,6 +130,7 @@
     async init() {
       try {
         await this.engine.init();
+        this.restoreMainDevice();
       } catch (err) {
         console.error('[app] engine init failed', err);
         U.toast('Audio engine failed: ' + err.message, 'bad');
@@ -1125,13 +1126,17 @@
       const jackState = this.engine.cueJack
         ? 'active on 3-4'
         : maxCh >= 4
-          ? 'four channels offered by Windows, pair not proved — left unused until a tone is heard in it'
-          : 'not offered by Windows (' + maxCh + ' channel' + (maxCh === 1 ? '' : 's') + ' only)';
+          ? 'four channels on this card, second pair folded into the main output by its driver — not usable'
+          : 'not on this output (' + maxCh + ' channel' + (maxCh === 1 ? '' : 's') + ' here)';
       const parts = [
         'audio: ' + outputs.length + ' output(s)' + (list.length ? ': ' + list.join(' | ') : ' (none reported)'),
         'channels the endpoint offers: ' + maxCh + ' (this app is using ' +
           (this.engine.ctx ? this.engine.ctx.destination.channelCount : 0) + ')',
         'controller jack (master 1-2, cue 3-4): ' + jackState,
+        'main output: ' +
+          (this.engine.ctx && this.engine.ctx.sinkId
+            ? this.engine.mainDeviceLabel || 'a chosen device'
+            : 'Windows default'),
         'cue to a chosen output: ' + (sink ? 'available' : 'NOT available in this browser'),
       ];
       const winList = Array.isArray(win.endpoints) ? win.endpoints : [];
@@ -2309,26 +2314,19 @@
               'card back its main pair and turns split cue on, and the list below sends PFL to a second device instead. ' +
               'Nothing is lost but the reload, and nothing about PFL changes the main output either way.</p>'
             : eng.maxChannels >= 4
-              ? '<p><b>Controller headphone jack: four channels, not proven.</b> Windows is handing the browser all four, but four channels ' +
-                'only feed that socket when the endpoint is two stereo pairs. Configured as 4.0 with a centre and a sub, Windows folds ' +
-                'channels 3-4 back into the main pair — PFL then comes out of the main jack and the H socket stays silent. This app ' +
-                'will not call the jack live until a tone has been heard in it.</p>' +
-                '<div class="midi-actions"><button class="chip" id="cans-checkjack">CHECK THE JACK</button>' +
-                '<button class="chip' + (eng.splitCue ? ' on' : '') + '" id="cans-split">SPLIT CUE</button></div>' +
-                '<p><b>CHECK THE JACK</b> sends 440 Hz to the main pair and 880 Hz to channels 3-4, then asks what you heard. The ' +
-                'permanent fix is in Windows: Win+R → <b>mmsys.cpl</b> → Playback → <b>Speakers (Numark MixTrack Go Audio)</b> → ' +
-                'right-click → <b>Configure</b> → <b>Quadraphonic</b> → <b>Test</b> → Next → Finish → reload. If Quadraphonic is ' +
-                'not offered, the driver only knows that 4.0 layout and no browser can feed the jack — split cue is then the route.</p>' +
-                (this.jackChecking
-                  ? '<p><b>What did you hear?</b> 880 Hz is the high tone, the one the headphone pair should have played.</p>' +
-                    '<div class="midi-actions"><button class="chip" id="cans-jackyes">880 Hz IN THE HEADPHONES</button>' +
-                    '<button class="chip" id="cans-jackno">STILL SILENT</button></div>'
-                  : '')
-              : '<p><b>Controller headphone jack: not open yet.</b> The card has four channels — 1-2 on M, 3-4 on H — but Windows is offering the ' +
-                'browser only ' + (eng.ctx ? eng.ctx.destination.maxChannelCount : 2) + ' of them, so the H socket stays silent. Open it by giving the device ' +
-                'four channels: Win+R → <b>mmsys.cpl</b> → Playback → the Mixtrack Go → right-click → <b>Configure</b> → Audio channels → ' +
-                '<b>Quadraphonic</b> → Next → Finish, then reload this app. Windows 11 hides that wizard from the normal sound panel, which is why ' +
-                'mmsys.cpl is needed. If Quadraphonic is not offered, the card is stereo-only in shared mode and the headphones need a second output.</p>') +
+              ? '<p><b>Controller headphone jack: folded into the main output.</b> This card pins its second pair to a 4.0 layout — ' +
+                'front, centre, sub — and Windows puts that layout back the moment the device reopens, so channels 3-4 never reach ' +
+                'the H socket: the card plays them into the main output instead. The VirtualDJ mapper turns <i>fake_hp</i> on for ' +
+                'this unit for the same reason, and that is also why nothing in a browser can open the jack here.</p>' +
+                '<p>Two routes work on this board, both one click away: <b>MAIN OUTPUT</b> below moves the mix to your desktop card ' +
+                'while PFL stays on the Mixtrack Go, or <b>SPLIT CUE</b> keeps everything where it is and puts PFL in the left ear ' +
+                'with the mix in the right.</p>' +
+                '<div class="midi-actions"><button class="chip' + (eng.splitCue ? ' on' : '') + '" id="cans-split">SPLIT CUE</button></div>'
+              : '<p><b>Controller headphone jack: not on this output.</b> Its second pair belongs to the four-channel endpoint and the ' +
+                'browser is on a device with ' + (eng.ctx ? eng.ctx.destination.maxChannelCount : 2) + ' channel(s) right now, so even ' +
+                'the folded pair is not arriving. Move <b>MAIN OUTPUT</b> back to the Mixtrack Go to have it at all — but the card pins ' +
+                'that endpoint to a 4.0 layout, so the H socket still cannot be fed on its own. SPLIT CUE, or the board as the cue ' +
+                'output, is the route that works.</p>') +
           (jack || !eng.ctx
             ? ''
             : '<div class="midi-actions"><button class="chip" id="cans-test">TEST OUTPUT</button></div>') +
@@ -2342,6 +2340,30 @@
             : needReveal
               ? '<div class="midi-actions"><button class="chip" id="cans-reveal">SHOW OUTPUTS…</button></div>'
               : '') +
+          '<h3>Main output</h3>' +
+          '<p>The mix leaves through Web Audio, which follows whichever card it is pointed at — the Windows default ' +
+          'until something moves it. Choose your desktop card here and the board stops carrying the mix entirely, which is what lets ' +
+          'the cue be audible on it. <b>Windows default</b> hands the choice back to mmsys.cpl.</p>' +
+          '<div class="midi-actions"><select id="mainout">' +
+          '<option value="">Windows default</option>' +
+          outs
+            .filter((o) => o.deviceId)
+            .map(
+              (o) =>
+                '<option value="' + esc(o.deviceId) + '"' +
+                (eng.ctx && eng.ctx.sinkId === o.deviceId ? ' selected' : '') + '>' +
+                esc(o.label || 'Output ' + String(o.deviceId).slice(0, 6)) + '</option>'
+            )
+            .join('') +
+          '</select>' +
+          (navigator.mediaDevices && navigator.mediaDevices.selectAudioOutput
+            ? '<button class="chip" id="mainpick">PICK…</button>'
+            : '') +
+          '</div>' +
+          (outs.filter((o) => o.deviceId).length
+            ? ''
+            : '<p><b>No devices are listed yet.</b> Chrome keeps output ids and names hidden until this page has been given one, ' +
+              'which is what <b>PICK…</b> does — its own dialog always lists every card.</p>') +
           '<h3>Deck outputs</h3>' +
           '<p>A deck can go to its own output — another sound card, a USB headset, or a virtual cable into a DAW. ' +
           'Clean is after tempo and key lock but before EQ, filter and FX; pre-fader is what PFL hears; post-fader is what the ' +
@@ -2356,6 +2378,23 @@
         const b = document.getElementById(id);
         if (b) b.addEventListener('click', fn);
       };
+      const mainSel = document.getElementById('mainout');
+      if (mainSel) {
+        mainSel.addEventListener('change', () => {
+          const opt = mainSel.options[mainSel.selectedIndex];
+          this.routeMainDevice(mainSel.value, opt ? opt.textContent : '');
+        });
+      }
+      on('mainpick', async () => {
+        try {
+          const dev = await navigator.mediaDevices.selectAudioOutput();
+          await this.routeMainDevice(dev.deviceId, dev.label);
+        } catch (err) {
+          if (!err || err.name !== 'NotAllowedError') {
+            U.toast('Main output: ' + (err && err.message ? err.message : err), 'bad');
+          }
+        }
+      });
       on('cans-pick', async () => {
         try {
           const dev = await navigator.mediaDevices.selectAudioOutput();
@@ -2468,6 +2507,40 @@
       });
     }
 
+    async routeMainDevice(deviceId, label) {
+      const eng = this.engine;
+      if (!eng.ctx) {
+        U.toast('Audio is not running yet — press play once, then choose an output', 'bad');
+        return;
+      }
+      try {
+        await eng.setMainDevice(deviceId, label);
+      } catch (err) {
+        U.toast('Main output: ' + (err && err.message ? err.message : err), 'bad');
+        this.openHeadphones();
+        return;
+      }
+      U.toast(deviceId ? 'Mix → ' + (label || 'chosen output') : 'Mix → Windows default', 'ok');
+      this.reportAudioOutputs();
+      if (document.getElementById('modal').classList.contains('show')) this.openHeadphones();
+    }
+
+    // A saved main output is only trusted if the browser still takes it: a card
+    // unplugged since leaves a stale id behind, and a failed switch must not
+    // leave the mix pointing at nothing.
+    restoreMainDevice() {
+      const eng = this.engine;
+      if (!eng.ctx) return;
+      const id = U.store.get('mainDeviceId', '');
+      if (!id) return;
+      const label = U.store.get('mainDeviceLabel', '');
+      eng.setMainDevice(id, label).catch(() => {
+        eng.mainDeviceId = '';
+        U.store.set('mainDeviceId', '');
+        U.store.set('mainDeviceLabel', '');
+      });
+    }
+
     // A deck on its own output: its stereo pair, on any output the browser can
     // address. Built the way openDJ does it — the route is a device plus a
     // channel pair, and the tap decides what travels down it.
@@ -2567,7 +2640,10 @@
         ['Windows layout', winList.length
           ? winList.map((e) => e.name + ' — ' + e.channels + ' ch, mask 0x' + Number(e.mask).toString(16) + ' (' + e.layout + ')').join(' | ')
           : 'not readable — the launcher did not answer /endpoint'],
-        ['Layout needed', 'the Go must be quad (front L/R + rear L/R, mask 0x33); a 4.0 centre/LFE layout folds 3-4 into 1-2'],
+        ['Layout needed', 'none will work: the Go driver pins a 4.0 layout (mask 0xF) and rewrites anything else on reopen, so 3-4 can never be a headphone pair'],
+        ['Main output', eng.ctx && eng.ctx.sinkId
+          ? (eng.mainDeviceLabel || 'a chosen device')
+          : 'Windows default (mmsys.cpl)'],
         ['Browser output', (function () {
           const n = dest ? dest.maxChannelCount : 0;
           const match = winList.filter((e) => Number(e.channels) === n);
