@@ -1112,12 +1112,49 @@
       const list = outputs.map((d, i) => d.label || 'output ' + (i + 1) + ' (name hidden)');
       const sink = typeof document.createElement('audio').setSinkId === 'function';
       const controller = outputs.find((d) => /numark|mixtrack|usb audio device/i.test(d.label || ''));
+      const maxCh = this.engine.ctx ? this.engine.ctx.destination.maxChannelCount : 0;
+      let win = { endpoints: [] };
+      try {
+        const r = await fetch('/endpoint', { cache: 'no-store' });
+        if (r.ok) win = await r.json();
+      } catch (err) {}
+      // Web Audio only says how many channels the endpoint offers. Whether those
+      // channels are two stereo pairs or a 4.0 layout with a centre and a sub is
+      // Windows' business, so the launcher reads it and this line repeats it —
+      // no guessing, and no claiming Windows withheld something it did not.
+      const jackState = this.engine.cueJack
+        ? 'active on 3-4'
+        : maxCh >= 4
+          ? 'four channels offered by Windows, pair not proved — left unused until a tone is heard in it'
+          : 'not offered by Windows (' + maxCh + ' channel' + (maxCh === 1 ? '' : 's') + ' only)';
       const parts = [
         'audio: ' + outputs.length + ' output(s)' + (list.length ? ': ' + list.join(' | ') : ' (none reported)'),
-        'web audio channels on this output: ' + (this.engine.ctx ? this.engine.ctx.destination.maxChannelCount : 0),
-        'controller jack (master 1-2, cue 3-4): ' + (this.engine.cueJack ? 'active' : 'not offered by Windows'),
+        'channels the endpoint offers: ' + maxCh + ' (this app is using ' +
+          (this.engine.ctx ? this.engine.ctx.destination.channelCount : 0) + ')',
+        'controller jack (master 1-2, cue 3-4): ' + jackState,
         'cue to a chosen output: ' + (sink ? 'available' : 'NOT available in this browser'),
       ];
+      const winList = Array.isArray(win.endpoints) ? win.endpoints : [];
+      // Which endpoint the browser is on can be read off the channel count: the
+      // Go is the only four-channel render endpoint with it plugged in, so a
+      // two-channel answer means the mix is going somewhere else entirely.
+      if (winList.length) {
+        const match = winList.filter((e) => Number(e.channels) === maxCh);
+        const where = match.length === 1
+          ? match[0].name + ' (mask 0x' + Number(match[0].mask).toString(16) + ', ' + match[0].layout + ')'
+          : match.length
+            ? 'one of: ' + match.map((e) => e.name).join(', ')
+            : 'no active endpoint reports ' + maxCh + ' channel(s)';
+        parts.push('the browser is rendering to: ' + maxCh + ' channel(s) — ' + where);
+      }
+      if (winList.length) {
+        parts.push(
+          'Windows endpoints: ' +
+            winList
+              .map((e) => e.name + ' — ' + e.channels + ' ch, mask 0x' + Number(e.mask).toString(16) + ' (' + e.layout + ')')
+              .join(' | ')
+        );
+      }
       if (controller) parts.push('controller interface visible as its own output: ' + controller.label);
       if (outputs.length && !named.length) {
         parts.push('Windows hides the names until this page is allowed to see devices');
@@ -2500,6 +2537,12 @@
       } catch (err) {}
       const esc = (s) =>
         String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+      let win = { endpoints: [] };
+      try {
+        const r = await fetch('/endpoint', { cache: 'no-store' });
+        if (r.ok) win = await r.json();
+      } catch (err) {}
+      const winList = Array.isArray(win.endpoints) ? win.endpoints : [];
       const midiNames = ((this.midi && this.midi.inputs) || []).map((i) => i.name || 'unnamed input');
       const named = (d, i) => d.label || 'name hidden (' + i + ')';
       const pairs = eng.cueJack
@@ -2521,7 +2564,19 @@
         ['Channels offered', dest ? dest.maxChannelCount + ' (' + dest.channelCountMode + '), using ' + dest.channelCount : '—'],
         ['Card pairs', pairs],
         ['Jack pair', eng.jackVerified ? 'proved — channels 3-4 were heard' : eng.cueJack ? 'engaged but unproven' : 'unproven, not used'],
-        ['Windows layout', 'not readable from the browser — mmsys.cpl: the Go must be Quadraphonic (front L/R, rear L/R); a 4.0 centre/LFE layout folds 3-4 into 1-2'],
+        ['Windows layout', winList.length
+          ? winList.map((e) => e.name + ' — ' + e.channels + ' ch, mask 0x' + Number(e.mask).toString(16) + ' (' + e.layout + ')').join(' | ')
+          : 'not readable — the launcher did not answer /endpoint'],
+        ['Layout needed', 'the Go must be quad (front L/R + rear L/R, mask 0x33); a 4.0 centre/LFE layout folds 3-4 into 1-2'],
+        ['Browser output', (function () {
+          const n = dest ? dest.maxChannelCount : 0;
+          const match = winList.filter((e) => Number(e.channels) === n);
+          return match.length === 1
+            ? n + ' channels — ' + match[0].name
+            : match.length
+              ? n + ' channels — one of: ' + match.map((e) => e.name).join(', ')
+              : n + ' channels — no active endpoint matches';
+        })()],
         ['Cue route', cueRoute],
         ['Cue level', Math.round((eng.cueLevel || 0) * 100) + '%'],
         ['Outputs', outs.length + (outs.length ? ': ' + outs.map((d, i) => named(d, i + 1)).join(' | ') : ': none the browser can name')],

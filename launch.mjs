@@ -26,6 +26,75 @@ let lastContact = Date.now();
 const logFile = join(root, 'tdj-log.txt');
 const log = (msg) => { appendFile(logFile, new Date().toISOString() + ' ' + msg + '\r\n').catch(() => {}); };
 
+// Windows owns the channel layout and the browser cannot see it: Web Audio only
+// reports how many channels the endpoint offers. A four-channel endpoint set up
+// as 4.0 with a centre and a sub folds 3-4 back into the main pair, which is the
+// opposite of a headphone pair - so the launcher asks Windows directly and both
+// the log line and the DIAG panel repeat what it answered.
+const LAYOUTS = {
+  0x3: 'stereo, front L/R',
+  0xf: '4.0, front L/R + centre + sub (folds 3-4 into 1-2)',
+  0x33: 'quad, front L/R + rear L/R',
+  0x37: '5.1',
+  0x3f: '5.1',
+  0x63f: '7.1',
+};
+const describeMask = (mask) => LAYOUTS[mask] || 'unrecognised layout';
+
+const ENDPOINT_PS = [
+  // Forward slashes: a backslash path through powershell -Command loses its
+  // separators (measured), and the registry provider accepts slashes.
+  "$out=@(); $base='HKLM:/SOFTWARE/Microsoft/Windows/CurrentVersion/MMDevices/Audio/Render'",
+  "foreach($k in Get-ChildItem $base){",
+  " $p=Get-Item (Join-Path $k.PSPath 'Properties'); if(-not $p){continue}",
+  " if((Get-ItemProperty $k.PSPath).DeviceState -ne 1){continue}",
+  " $names=$p.GetValueNames()",
+  " $gn=$names|Where-Object{$_ -like '*{a45c254e-df1c-4efd-8020-67d146a850e0},2'}|Select-Object -First 1",
+  " $gf=$names|Where-Object{$_ -like '*{f19f064d-082c-4e27-bc73-6882a1bb8e4c},0'}|Select-Object -First 1",
+  " $name=if($gn){$p.GetValue($gn)}else{'unnamed'}",
+  " $blob=@(); if($gf){foreach($v in $p.GetValue($gf)){$blob+=[byte]$v}}",
+  " $ch=0; $mask=0",
+  " if($blob.Length -ge 32){$ch=[BitConverter]::ToUInt16($blob,10);$mask=[BitConverter]::ToUInt32($blob,28)}",
+  " $out+=[pscustomobject]@{name=$name;channels=$ch;mask=[int64]$mask}",
+  "}",
+  "ConvertTo-Json -InputObject @($out) -Compress",
+].join('; ');
+
+let endpointCache = { at: 0, data: null };
+function windowsEndpoints() {
+  if (endpointCache.data && Date.now() - endpointCache.at < 5000) return endpointCache.data;
+  try {
+    const run = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ENDPOINT_PS], {
+      encoding: 'utf8',
+      timeout: 20000,
+      windowsHide: true,
+    });
+    const raw = (run.stdout || '').trim();
+    if (!raw && run.stderr) throw new Error(run.stderr.trim().slice(0, 200));
+    const parsed = raw ? JSON.parse(raw) : [];
+    const list = (Array.isArray(parsed) ? parsed : [parsed]).map((e) => ({
+      name: e.name,
+      channels: e.channels,
+      mask: e.mask,
+      layout: describeMask(e.mask),
+    }));
+    endpointCache = { at: Date.now(), data: { endpoints: list } };
+    return endpointCache.data;
+  } catch (err) {
+    endpointCache = { at: Date.now(), data: { endpoints: [], error: String((err && err.message) || err) } };
+    return endpointCache.data;
+  }
+}
+
+const describeEndpoints = (info) =>
+  info.endpoints.length
+    ? info.endpoints
+        .map((e) => e.name + ' - ' + e.channels + ' ch, mask 0x' + Number(e.mask).toString(16) + ' (' + e.layout + ')')
+        .join(' | ')
+    : 'unreadable' + (info.error ? ' (' + info.error + ')' : '');
+
+
+
 const types = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
@@ -44,6 +113,10 @@ const server = createServer(async (req, res) => {
     const url = new URL(req.url, 'http://' + host);
     if (url.pathname === '/health') {
       res.writeHead(200, { 'content-type': 'text/plain' }).end('ok');
+      return;
+    }
+    if (url.pathname === '/endpoint') {
+      res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' }).end(JSON.stringify(windowsEndpoints()));
       return;
     }
     if (url.pathname === '/beat') {
