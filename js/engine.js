@@ -70,11 +70,9 @@
 
       // The controller's card is one device with two stereo pairs: 1-2 on the
       // main jack and 3-4 on the headphone jack. That is how Mixxx, Open Jockey
-      // and Serato drive a controller's headphones. Windows usually hands the
-      // browser the first pair only, because the endpoint sits on a Stereo
-      // speaker layout and Chrome then reports two channels; set the device to
-      // Quadraphonic in mmsys.cpl and Chrome reports four, and the cue can leave
-      // on the card's own headphone pair with no second output at all.
+      // and Serato drive a controller's headphones, and Windows hands Chrome all
+      // four channels of it, so the mix and the cue each keep a full stereo pair
+      // with no second output and no panning of either one.
       this.cueJack = false;
       this.cueMerge = null;
       this.cueJackSwap = false;
@@ -82,15 +80,16 @@
       // What the device offered before anything was asked of it. Chrome can shrink
       // this reading once the destination has been set to a lower channel count,
       // so it is recorded here and used for every later switch, not re-read.
-      // Four channels are only useful if they are two stereo pairs. A 4.0 layout
-      // (front, centre, sub) folds channels 3-4 into the main pair, so the jack
-      // has to be proved once before it is ever trusted.
       this.maxChannels = 2;
       this.jackVerified = U.store.get('jackVerified', false) === true;
       try {
         const dest = ctx.destination;
         this.maxChannels = dest.maxChannelCount;
-        if (dest.maxChannelCount >= 4 && this.jackVerified) {
+        // The Go is a four-output card and Windows hands Chrome all four
+        // channels: master on 1-2, headphones on 3-4, exactly as Mixxx, Serato
+        // and djay drive it. The pair is taken whenever it is there - this is
+        // the normal route, not an experiment to be proved before use.
+        if (dest.maxChannelCount >= 4) {
           dest.channelCount = 4;
           dest.channelCountMode = 'explicit';
           this.cueJack = dest.channelCount === 4;
@@ -203,8 +202,11 @@
       this.cueGain.gain.setTargetAtTime(Math.pow(this.cueLevel, 2), this.ctx.currentTime, 0.02);
     }
 
-    setSplitCue(on) {
-      this.splitCue = !!on;
+    // Split cue is gone for good: it put the mix in one ear and PFL in the
+    // other, and a one-eared output is never acceptable here. Both pairs stay
+    // full stereo; the call is kept only so old call sites stay harmless.
+    setSplitCue() {
+      this.splitCue = false;
       this._routeCue(!!this.cueDeviceId);
     }
 
@@ -411,9 +413,10 @@
     // main pair, so the H socket sounds exactly like the main output. Nothing in
     // the browser can read that layout, so the pair stays unused until it is heard.
     setJackVerified(on) {
+      // Wording only: the pair is engaged whenever the endpoint offers four
+      // channels, so a "not heard" answer must never switch the jack off.
       this.jackVerified = !!on;
       U.store.set('jackVerified', this.jackVerified);
-      this.setCueJack(this.jackVerified);
       return this.jackVerified;
     }
 
@@ -464,22 +467,17 @@
       this.cueToDevice = !!toDevice;
       if (!this.ctx) return;
       const t = this.ctx.currentTime;
-      // PFL never joins the master by itself. The cue only reaches the main
-      // output when SPLIT CUE is switched on by hand, which is a monitoring
-      // choice of its own: the mix goes to one ear and the cue to the other.
-      // Left automatic, folding cue into master is what made a cued deck appear
-      // in the room at full level, ignoring the crossfader.
-      // The card's own headphone pair counts as a dedicated output: the cue is
-      // already leaving on it, so split cue is not wanted and folding it into
-      // the master would just double it.
-      const dedicated = !!toDevice || !!this.cueJack;
-      const split = !dedicated && !!this.splitCue;
-      this.cueToMaster.gain.setTargetAtTime(split ? 1 : 0, t, 0.02);
+      // PFL never joins the master, by any route. The cue leaves on the card's
+      // headphone pair, or on a chosen output, and nowhere else, so a cued deck
+      // can never appear in the room at any level or on any side.
       if (this.cueJackGain) this.cueJackGain.gain.setTargetAtTime(toDevice ? 0 : 1, t, 0.02);
-      // Split cue only makes sense on a shared output: master hard right, cue
-      // hard left. A dedicated cue output stays centred and split is ignored.
-      this.masterPan.pan.setTargetAtTime(split ? 1 : 0, t, 0.02);
-      this.cuePan.pan.setTargetAtTime(split ? -1 : 0, t, 0.02);
+      // Master and cue are stereo at all times. Nothing here pans either one,
+      // and the cue is never folded into the master: PFL is a listen-only tap on
+      // its own pair, so cueing can never make the room louder or put one deck
+      // in one ear.
+      this.cueToMaster.gain.setTargetAtTime(0, t, 0.02);
+      this.masterPan.pan.setTargetAtTime(0, t, 0.02);
+      this.cuePan.pan.setTargetAtTime(0, t, 0.02);
     }
 
     // ------------------------------------------------------------ recording

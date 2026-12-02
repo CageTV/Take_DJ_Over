@@ -1029,27 +1029,20 @@
       // leaves on its own output - so cueing can never make the room louder or
       // bring in a deck the crossfader has faded out.
       const eng = this.engine;
-      if (deck.cueOn && !eng.cueDeviceId && !eng.cueJack && !eng.splitCue) {
-        U.toast(
-          'Deck ' + deck.id + ' is in the cue bus but nothing is playing it — open the controller jack under CANS ' +
-            '(Windows has to give the card four channels), pick another output there, or press SPLIT CUE to monitor in one ear',
-          'bad'
-        );
+      if (deck.cueOn && !eng.cueDeviceId && !eng.cueJack) {
+        U.toast('Deck ' + deck.id + ' is in the cue bus but nothing is playing it — open CANS and check the controller jack', 'bad');
       } else if (deck.cueOn) {
         U.toast(
           'Deck ' + deck.id + ' cued — ' +
             (eng.cueJack && !eng.cueDeviceId
-              ? 'controller headphone jack only, the main jack keeps the crossfader'
-              : eng.cueDeviceId
-                ? 'headphones only, main untouched'
-                : 'left ear, mix in the right (split cue)'),
+              ? 'controller headphone jack only, stereo; the main jack keeps the crossfader'
+              : 'headphones only, main untouched'),
           'ok'
         );
       }
       U.report(
         'cue: deck ' + deck.id + ' PFL ' + (deck.cueOn ? 'on' : 'off') +
-          ' — cue output ' + (this.engine.cueDeviceId || 'none') +
-          ', split cue ' + (this.engine.splitCue ? 'on' : 'off')
+          ' — cue output ' + (this.engine.cueDeviceId || (this.engine.cueJack ? 'card pair 3-4' : 'none'))
       );
     }
 
@@ -1124,9 +1117,9 @@
       // Windows' business, so the launcher reads it and this line repeats it —
       // no guessing, and no claiming Windows withheld something it did not.
       const jackState = this.engine.cueJack
-        ? 'active on 3-4'
+        ? 'live — master 1-2, headphones 3-4, both stereo'
         : maxCh >= 4
-          ? 'four channels on this card, second pair folded into the main output by its driver — not usable'
+          ? 'four channels offered but the pair is switched off — USE THE CARD JACK in CANS'
           : 'not on this output (' + maxCh + ' channel' + (maxCh === 1 ? '' : 's') + ' here)';
       const parts = [
         'audio: ' + outputs.length + ' output(s)' + (list.length ? ': ' + list.join(' | ') : ' (none reported)'),
@@ -1161,6 +1154,18 @@
         );
       }
       if (controller) parts.push('controller interface visible as its own output: ' + controller.label);
+      // A two-channel answer means the mix is on some other card, and no routing
+      // in here can put the cue in the Go's jack until it moves. Say it once,
+      // out loud, instead of leaving PFL silently dead.
+      if (maxCh > 0 && maxCh < 4 && !this._warnedMixOffGo) {
+        const go = winList.find((e) => Number(e.channels) >= 4);
+        if (go) {
+          this._warnedMixOffGo = true;
+          setTimeout(() => {
+            U.toast('The mix is on ' + maxCh + ' channels, not the Mixtrack Go. Set "' + go.name + '" as the Windows default output and reload — only that card carries the headphones.', 'bad');
+          }, 6000);
+        }
+      }
       if (outputs.length && !named.length) {
         parts.push('Windows hides the names until this page is allowed to see devices');
       }
@@ -1428,46 +1433,14 @@
       );
 
       document.getElementById('btn-record').addEventListener('click', () => this.toggleRecord());
-      document.getElementById('btn-split').addEventListener('click', () => {
-        if (this.engine.cueDeviceId) {
-          U.toast('Cue is already on ' + (this.engine.cueDeviceLabel || 'the headphone output') + ' — split cue only applies to the shared output', 'bad');
-          return;
-        }
-        if (this.engine.cueJack) {
-          // The way out of a second pair that Windows offers but never wires:
-          // hand the card back its stereo output and monitor in one ear.
-          this.engine.setCueJack(false);
-          this.setSplitCue(true);
-          U.toast('Second pair off — split cue on: PFL in the left ear, the mix in the right', 'ok');
-          return;
-        }
-        this.setSplitCue(!this.engine.splitCue);
-        U.toast(
-          this.engine.splitCue
-            ? 'SPLIT CUE on — PFL in the left ear, the mix in the right. Switch it off for a full stereo main.'
-            : 'SPLIT CUE off — the main output is whole stereo again',
-          'ok'
-        );
-        if (!this.engine.splitCue && this.cueWanted()) {
-          U.toast('PFL is still on, but with no cue output it can only be heard through SPLIT CUE', 'bad');
-        }
-      });
       document.getElementById('btn-cans').addEventListener('click', () => this.openHeadphones());
       document.getElementById('btn-diag').addEventListener('click', () => this.openDiagnostics());
       this.syncCueChip();
       this.syncSplitChip();
-      // Split cue is remembered: it is the route that works on any card.
-      if (U.store.get('splitChoice', null) === true) this.setSplitCue(true);
-      // Four channels that are not two stereo pairs leave PFL with no route, and
-      // split cue is the one route every card has. It starts on until the jack is
-      // proved or a second output is chosen by hand.
-      if (this.engine.maxChannels >= 4 && !this.engine.cueJack && !U.store.get('splitChoice', false)) {
-        this.setSplitCue(true);
-        setTimeout(
-          () => U.toast('PFL is on split cue — Windows offers four channels, but the headphone pair is unproven. CANS → CHECK THE JACK.', 'ok'),
-          4000
-        );
-      }
+      // Split cue is gone, and it must never come back by itself: it is what
+      // panned deck A into one ear and deck B into the other. Both outputs stay
+      // full stereo, so a stored choice from an older build is cleared here.
+      U.store.set('splitChoice', false);
       document.getElementById('btn-midi').addEventListener('click', async () => {
         await this.midi.ensureAccess();
         this.openMidi();
@@ -2240,7 +2213,7 @@
       const esc = (s) =>
         String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
       const routed = !!eng.cueDeviceId;
-      const jack = !!eng.cueJack && !!eng.jackVerified;
+      const jack = !!eng.cueJack;
       const rows = outs
         .filter((d) => d.deviceId && d.deviceId !== 'default' && d.deviceId !== 'communications')
         .map(
@@ -2290,9 +2263,7 @@
             ? 'Cue is on the <b>controller headphone jack</b> — PFL is in the H socket only, and the main output keeps exactly what the faders and crossfader say.'
             : routed
               ? 'Cue bus on <b>' + esc(eng.cueDeviceLabel || 'a separate output') + '</b> — PFL is heard there only, and the main output is left exactly as the faders and crossfader have it.'
-              : eng.splitCue
-                ? 'PFL is on <b>split cue</b> — the cue bus in the left ear, the mix in the right, both on the main output. Pick an output below to hear PFL on its own instead.'
-                : 'No cue output is chosen, so PFL has nowhere to play. Pick one below and every deck you cue is heard there, while the main output keeps playing the mix.') +
+              : 'No cue output is chosen, so PFL has nowhere to play. Open <b>the controller headphone jack</b> below, or pick an output — every deck you cue is then heard there in stereo, while the main output keeps playing the mix.') +
           '</p>' +
           '<p class="cans-live" id="cans-live">reading the cue bus…</p>' +
           (routed && jack
@@ -2314,25 +2285,20 @@
               'card back its main pair and turns split cue on, and the list below sends PFL to a second device instead. ' +
               'Nothing is lost but the reload, and nothing about PFL changes the main output either way.</p>'
             : eng.maxChannels >= 4
-              ? '<p><b>Controller headphone jack: folded into the main output.</b> This card pins its second pair to a 4.0 layout — ' +
-                'front, centre, sub — and Windows puts that layout back the moment the device reopens, so channels 3-4 never reach ' +
-                'the H socket: the card plays them into the main output instead. The VirtualDJ mapper turns <i>fake_hp</i> on for ' +
-                'this unit for the same reason, and that is also why nothing in a browser can open the jack here.</p>' +
-                '<p>Two routes work on this board, both one click away: <b>MAIN OUTPUT</b> below moves the mix to your desktop card ' +
-                'while PFL stays on the Mixtrack Go, or <b>SPLIT CUE</b> keeps everything where it is and puts PFL in the left ear ' +
-                'with the mix in the right.</p>' +
-                '<div class="midi-actions"><button class="chip' + (eng.splitCue ? ' on' : '') + '" id="cans-split">SPLIT CUE</button></div>'
-              : '<p><b>Controller headphone jack: not on this output.</b> Its second pair belongs to the four-channel endpoint and the ' +
-                'browser is on a device with ' + (eng.ctx ? eng.ctx.destination.maxChannelCount : 2) + ' channel(s) right now, so even ' +
-                'the folded pair is not arriving. Move <b>MAIN OUTPUT</b> back to the Mixtrack Go to have it at all — but the card pins ' +
-                'that endpoint to a 4.0 layout, so the H socket still cannot be fed on its own. SPLIT CUE, or the board as the cue ' +
-                'output, is the route that works.</p>') +
+              ? '<p><b>Controller headphone jack: switched off.</b> Windows is offering all four channels of the card, but the ' +
+                'headphone pair is disconnected. <b>USE THE CARD JACK</b> puts it back: master stays on 1-2 and PFL goes to 3-4, ' +
+                'both in stereo.</p>' +
+                '<div class="midi-actions"><button class="chip" id="cans-checkjack">USE THE CARD JACK</button></div>'
+              : '<p><b>Controller headphone jack: not on this output.</b> The browser is on a device with ' +
+                (eng.ctx ? eng.ctx.destination.maxChannelCount : 2) + ' channel(s) right now. Set <b>MAIN OUTPUT</b> below to ' +
+                '<b>Speakers (Numark MixTrack Go Audio)</b> — that is the card whose channels 3-4 are the headphones — and the jack ' +
+                'comes back, in stereo, with the mix still on 1-2.</p>') +
           (jack || !eng.ctx
             ? ''
             : '<div class="midi-actions"><button class="chip" id="cans-test">TEST OUTPUT</button></div>') +
           (outs.length <= 1 && !jack
-            ? '<p><b>One output right now:</b> the alternative is a second output for the headphones — a USB headset, or the PC socket. ' +
-              'SPLIT CUE does the same in one ear: the mix on the right, PFL on the left, on the main output itself.</p>'
+            ? '<p><b>One output right now:</b> the Go is the card to use — it carries the main jack and the headphones as two ' +
+              'stereo pairs of the same device, so no second output is needed.</p>'
             : '') +
           (jack ? '' : '<div class="midi-actions"><button class="chip" id="cans-reload">RELOAD APP</button></div>') +
           (canPick
@@ -2427,9 +2393,7 @@
           ? 'your chosen output'
           : eng.cueJack
             ? 'the card pair ' + (eng.cueJackSwap ? '1-2' : '3-4')
-            : eng.splitCue
-              ? 'the left ear'
-              : 'nowhere yet — pick a route below';
+            : 'nowhere yet — pick a route below';
         live.textContent =
           db < -70
             ? 'Cue bus: silent. Press PFL on a deck and turn the CUE GAIN knob up — nothing is being sent to ' + where + '.'
@@ -2450,10 +2414,6 @@
           w ? 'ok' : 'bad'
         );
       });
-      on('cans-split', () => {
-        this.setSplitCue(!this.engine.splitCue);
-        this.openHeadphones();
-      });
       on('cans-jackyes', () => {
         this.jackChecking = false;
         this.engine.setJackVerified(true);
@@ -2463,15 +2423,14 @@
       on('cans-jackno', () => {
         this.jackChecking = false;
         this.engine.setJackVerified(false);
-        this.setSplitCue(true);
         this.openHeadphones();
-        U.toast('Pair stays off and PFL is on split cue — fix the Windows layout in DIAG, then check again', 'bad');
+        U.toast('Noted — the pair stays on. Turn the CUE GAIN knob up and press TEST JACKS again', 'bad');
       });
       on('cans-nojack', () => {
         this.engine.setCueJack(false);
         this.setSplitCue(true);
         this.openHeadphones();
-        U.toast('Second pair off — everything is back on the main jack, split cue on', 'ok');
+        U.toast('Second pair off — both outputs are stereo on the main pair', 'ok');
       });
       ['A', 'B'].forEach((id) => {
         const sel = document.getElementById('deckout-' + id);
@@ -2624,10 +2583,8 @@
       const cueRoute = eng.cueDeviceId
         ? 'second output: ' + (eng.cueDeviceLabel || String(eng.cueDeviceId).slice(0, 8))
         : eng.cueJack
-          ? 'the card headphone pair'
-          : eng.splitCue
-            ? 'split cue, left ear '
-            : 'not set — PFL has nowhere to play';
+          ? 'the card headphone pair (channels 3-4, stereo)'
+          : 'not set — PFL has nowhere to play';
       const lines = [
         ['Browser', (navigator.userAgent.match(/(Chrome|Edge|Firefox)\/[\d.]+/) || ['not recognised'])[0]],
         ['Secure context', window.isSecureContext ? 'yes' : 'no — MIDI and output routing need 127.0.0.1 or https'],
@@ -2636,11 +2593,11 @@
         ['Latency', ctx ? ((ctx.baseLatency || 0) * 1000).toFixed(1) + ' ms base, ' + ((ctx.outputLatency || 0) * 1000).toFixed(1) + ' ms output' : '—'],
         ['Channels offered', dest ? dest.maxChannelCount + ' (' + dest.channelCountMode + '), using ' + dest.channelCount : '—'],
         ['Card pairs', pairs],
-        ['Jack pair', eng.jackVerified ? 'proved — channels 3-4 were heard' : eng.cueJack ? 'engaged but unproven' : 'unproven, not used'],
+        ['Jack pair', eng.cueJack ? 'in use — master 1-2, headphones 3-4' : 'not engaged'],
         ['Windows layout', winList.length
           ? winList.map((e) => e.name + ' — ' + e.channels + ' ch, mask 0x' + Number(e.mask).toString(16) + ' (' + e.layout + ')').join(' | ')
           : 'not readable — the launcher did not answer /endpoint'],
-        ['Layout needed', 'none will work: the Go driver pins a 4.0 layout (mask 0xF) and rewrites anything else on reopen, so 3-4 can never be a headphone pair'],
+        ['Layout needed', 'none — the card is driven as four channels: master on 1-2, headphones on 3-4, both stereo'],
         ['Main output', eng.ctx && eng.ctx.sinkId
           ? (eng.mainDeviceLabel || 'a chosen device')
           : 'Windows default (mmsys.cpl)'],
@@ -2740,24 +2697,16 @@
       return !!((this.decks.A && this.decks.A.cueOn) || (this.decks.B && this.decks.B.cueOn));
     }
 
-    // Split cue is always a choice, never automatic: it is the only way to hear
-    // PFL on a single stereo output, and it costs the main output a channel, so
-    // switching it on behind the user's back is what made PFL feel like a volume
-    // boost instead of a listen.
-    setSplitCue(on) {
-      this.engine.setSplitCue(on);
-      U.store.set('splitChoice', !!on);
-      this.syncSplitChip();
+    // Split cue is removed. It put the mix in one ear and PFL in the other, and a
+    // one-eared main output is never acceptable here.
+    setSplitCue() {
+      this.engine.setSplitCue(false);
+      U.store.set('splitChoice', false);
     }
 
     syncSplitChip() {
       const btn = document.getElementById('btn-split');
-      if (!btn) return;
-      const on = !!this.engine.splitCue;
-      btn.classList.toggle('on', on);
-      btn.title = on
-        ? 'Split cue on — the mix in the right ear, the cue bus (PFL) in the left. Only useful with the headphones on the main output'
-        : 'Split cue: put the mix in the right ear and PFL in the left, for headphones plugged into the main output';
+      if (btn) btn.hidden = true;
     }
 
     // Plugging a headset in adds an output and the browser says so here. The
