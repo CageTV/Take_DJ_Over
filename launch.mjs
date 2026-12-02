@@ -33,7 +33,7 @@ const log = (msg) => { appendFile(logFile, new Date().toISOString() + ' ' + msg 
 // the log line and the DIAG panel repeat what it answered.
 const LAYOUTS = {
   0x3: 'stereo, front L/R',
-  0xf: '4.0, front L/R + centre + sub (folds 3-4 into 1-2)',
+  0xf: '4.0, front L/R + centre + sub',
   0x33: 'quad, front L/R + rear L/R',
   0x37: '5.1',
   0x3f: '5.1',
@@ -55,7 +55,7 @@ const ENDPOINT_PS = [
   " $blob=@(); if($gf){foreach($v in $p.GetValue($gf)){$blob+=[byte]$v}}",
   " $ch=0; $mask=0",
   " if($blob.Length -ge 32){$ch=[BitConverter]::ToUInt16($blob,10);$mask=[BitConverter]::ToUInt32($blob,28)}",
-  " $out+=[pscustomobject]@{name=$name;channels=$ch;mask=[int64]$mask}",
+  " $out+=[pscustomobject]@{id=$k.PSChildName;name=$name;channels=$ch;mask=[int64]$mask}",
   "}",
   "ConvertTo-Json -InputObject @($out) -Compress",
 ].join('; ');
@@ -73,6 +73,7 @@ function windowsEndpoints() {
     if (!raw && run.stderr) throw new Error(run.stderr.trim().slice(0, 200));
     const parsed = raw ? JSON.parse(raw) : [];
     const list = (Array.isArray(parsed) ? parsed : [parsed]).map((e) => ({
+      id: e.id,
       name: e.name,
       channels: e.channels,
       mask: e.mask,
@@ -84,6 +85,44 @@ function windowsEndpoints() {
     endpointCache = { at: Date.now(), data: { endpoints: [], error: String((err && err.message) || err) } };
     return endpointCache.data;
   }
+}
+
+// Chrome reads Windows' default output when the page opens, and a device that
+// is not the default is never the one whose channels Web Audio gets: sitting on
+// the desktop card is exactly why the Go's headphone pair looks absent. So the
+// launcher points Windows at the controller before the browser starts - the
+// whole app depends on those four channels being the ones the browser sees.
+function ensureControllerDefault() {
+  const info = windowsEndpoints();
+  // Windows names the controller's endpoint "Speakers" - the model name lives on
+  // the device, not the endpoint - so it is identified by having four channels,
+  // which no other active render endpoint on this machine has.
+  const go = (info.endpoints || []).find(
+    (e) => Number(e.channels) >= 4 && /speakers|numark|mixtrack|mix track/i.test(e.name || '') && e.id
+  );
+  if (!go) {
+    log('default output: no four-channel controller endpoint found - Windows left alone');
+    return false;
+  }
+  const script = join(root, 'tools', 'set-default-output.ps1');
+  if (!existsSync(script)) {
+    log('default output: tools/set-default-output.ps1 is missing - Windows left alone');
+    return false;
+  }
+  const deviceId = '{0.0.0.00000000}.' + go.id;
+  const run = spawnSync(
+    'powershell.exe',
+    ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script, '-EndpointId', deviceId],
+    { encoding: 'utf8', timeout: 30000, windowsHide: true }
+  );
+  const out = ((run.stdout || '') + ' ' + (run.stderr || '')).trim().replace(/\s+/g, ' ');
+  log(
+    'default output: ' + go.name + ' -> ' +
+      (run.status === 0 ? 'Windows default now' : 'FAILED (exit ' + run.status + ')') +
+      (out ? ' [' + out.slice(0, 300) + ']' : '')
+  );
+  endpointCache = { at: 0, data: null };
+  return run.status === 0;
 }
 
 const describeEndpoints = (info) =>
@@ -227,6 +266,7 @@ function findBrowser() {
 const port = await findPort().catch((err) => { log('FATAL ' + err.message); process.exit(1); });
 const url = 'http://' + host + ':' + port + '/';
 log('started ' + url + ' from ' + root);
+ensureControllerDefault();
 
 if (!noOpen) {
   const browser = findBrowser();
