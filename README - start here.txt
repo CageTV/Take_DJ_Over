@@ -27,6 +27,21 @@ The VIDEO tab (bottom right, beside REMIX PADS) is the video mixer:
          in exactly the same spot. FULL goes fullscreen.
   REC    records the picture with the master audio into a .webm file.
 
+AI stems (ACAPELLA / INSTRUMENTAL)
+----------------------------------
+Every song you load on a deck is separated once, in the background, into vocals
+and music by an AI model (runs on the graphics card if it can, else the CPU).
+The badge beside ACAP / INST shows the progress; when it says AI STEMS ✓ the two
+buttons remove the voice or the music completely. Until then they use a quick
+filter version. Results are cached, so the same song is instant next time.
+
+Library
+-------
++ FOLDER adds a music folder to the tree on the left; every folder you add stays
+there with its subfolders. Click a folder to see just its songs, ✕ to take it out
+of the list (nothing is deleted). Covers, artist, album and file date come from
+the songs themselves.
+
 Your music folder
 -----------------
 Map a folder once with FOLDER and the app remembers it: next time a RESTORE chip

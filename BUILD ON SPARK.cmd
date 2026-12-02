@@ -59,6 +59,8 @@ for %%f in (index.html styles.css launch.mjs serve.mjs favicon.ico "Take DJ Over
 xcopy /e /i /y /q js "%PKG%\js" || goto :fail
 xcopy /e /i /y /q media "%PKG%\media" || goto :fail
 xcopy /e /i /y /q tools "%PKG%\tools" || goto :fail
+xcopy /e /i /y /q vendor "%PKG%\vendor" || goto :fail
+xcopy /e /i /y /q models "%PKG%\models" || goto :fail
 
 echo [3/9] bundling the Node runtime + ffmpeg converter
 copy /y "%SRC%" "%PKG%\runtime\node.exe" || goto :fail
@@ -67,6 +69,7 @@ copy /y "runtime\ffmpeg.exe" "%PKG%\runtime\ffmpeg.exe" || goto :fail
 echo [4/9] syntax checks
 "%SRC%" --check launch.mjs || goto :fail
 "%SRC%" --check serve.mjs || goto :fail
+"%SRC%" tools\stems.mjs --selftest || goto :fail
 for %%f in (js\*.js js\worklets\*.js tools\*.mjs) do (
   "%SRC%" --check "%%f" || goto :fail
 )
@@ -74,6 +77,7 @@ for %%f in (js\*.js js\worklets\*.js tools\*.mjs) do (
 echo [5/9] built-in audio/MIDI self-tests
 "%SRC%" tools\bpm-check.mjs || goto :fail
 "%SRC%" tools\midi-check.mjs || goto :fail
+"%SRC%" tools\go-led-check.mjs || goto :fail
 
 echo [6/9] live smoke test of the launcher
 powershell -NoProfile -ExecutionPolicy Bypass -File "tools\build-smoke.ps1" || goto :fail

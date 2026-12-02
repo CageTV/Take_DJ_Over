@@ -1,12 +1,12 @@
 // Take DJ Over portable launcher: one double-click, no install, no console.
 // Serves this folder on 127.0.0.1, opens Chrome/Edge, quits when the tab is closed.
 import { createServer } from 'node:http';
-import { readFile, stat, appendFile, mkdtemp, rename, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { readFile, stat, appendFile, mkdtemp, rename, rm, mkdir, readdir, utimes } from 'node:fs/promises';
+import { tmpdir, cpus, setPriority, constants as osConstants } from 'node:os';
 import { extname, join, normalize, resolve } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { createReadStream, createWriteStream, existsSync, rmSync } from 'node:fs';
-import { randomUUID } from 'node:crypto';
+import { randomUUID, createHash } from 'node:crypto';
 
 const root = resolve(import.meta.dirname);
 const host = '127.0.0.1';
@@ -33,7 +33,7 @@ const log = (msg) => { appendFile(logFile, new Date().toISOString() + ' ' + msg 
 // the log line and the DIAG panel repeat what it answered.
 const LAYOUTS = {
   0x3: 'stereo, front L/R',
-  0xf: '4.0, front L/R + centre + sub',
+  0xf: '3.1, front L/R + centre + sub - folds 3-4 into 1-2, headphones silent',
   0x33: 'quad, front L/R + rear L/R',
   0x37: '5.1',
   0x3f: '5.1',
@@ -122,6 +122,36 @@ function ensureControllerDefault() {
       (out ? ' [' + out.slice(0, 300) + ']' : '')
   );
   endpointCache = { at: 0, data: null };
+  ensureQuadLayout(go, deviceId);
+  return run.status === 0;
+}
+
+// The Go's four channels must be laid out as quad (0x33: front L/R + rear L/R).
+// Chrome renders a four-channel AudioContext as quad, so on a quad endpoint
+// channels 3-4 land on the headphone jack untouched. On any other layout - the
+// 0xf "L/R + centre + sub" this card has been found on - Windows remixes the
+// rear pair into the front pair and the headphones get nothing at all. This is
+// the same change as Sound control panel > Configure > Quadraphonic.
+function ensureQuadLayout(go, deviceId) {
+  if (Number(go.channels) !== 4) return false;
+  if (Number(go.mask) === 0x33) {
+    log('speaker layout: ' + go.name + ' already quad (0x33) - headphone pair passes straight through');
+    return true;
+  }
+  const script = join(root, 'tools', 'set-endpoint-quad.ps1');
+  if (!existsSync(script)) {
+    log('speaker layout: tools/set-endpoint-quad.ps1 is missing - layout left at 0x' + Number(go.mask).toString(16));
+    return false;
+  }
+  const run = spawnSync(
+    'powershell.exe',
+    ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script, '-EndpointId', deviceId],
+    { encoding: 'utf8', timeout: 30000, windowsHide: true }
+  );
+  const out = ((run.stdout || '') + ' ' + (run.stderr || '')).trim().replace(/\s+/g, ' ');
+  log('speaker layout: ' + go.name + ' 0x' + Number(go.mask).toString(16) + ' -> quad: ' +
+    (run.status === 0 ? 'done' : 'FAILED (exit ' + run.status + ')') + (out ? ' [' + out.slice(0, 300) + ']' : ''));
+  endpointCache = { at: 0, data: null };
   return run.status === 0;
 }
 
@@ -161,6 +191,11 @@ const server = createServer(async (req, res) => {
     if (url.pathname === '/beat') {
       lastContact = Date.now();
       res.writeHead(204).end();
+      return;
+    }
+    if (url.pathname.startsWith('/stems')) {
+      lastContact = Date.now();
+      await handleStems(req, res, url);
       return;
     }
     if (url.pathname === '/convert') {
@@ -292,6 +327,138 @@ setInterval(() => {
   }
 }, 5000).unref();
 
+// ---------------------------------------------------------------------------
+// Cue bridge. The Go's driver only accepts its 3.1 layout (0xF) and Chrome folds
+// a 4-channel AudioContext's channels 3-4 into 1-2 on such an endpoint, so the
+// headphone pair is unreachable from the page. Instead the page streams the cue
+// bus here over a WebSocket (/cue) and tools/cue-bridge.ps1 writes it straight
+// into channels 3-4 in the endpoint's own format - no Windows remix involved.
+const findGo = (info) =>
+  (info.endpoints || []).find(
+    (e) => Number(e.channels) >= 4 && /speakers|numark|mixtrack|mix track/i.test(e.name || '') && e.id
+  );
+const bridges = new Set();
+
+function wsSend(socket, text) {
+  const body = Buffer.from(String(text));
+  if (body.length > 125 || socket.destroyed) return;
+  socket.write(Buffer.concat([Buffer.from([0x81, body.length]), body]));
+}
+
+server.on('upgrade', (req, socket) => {
+  let u;
+  try {
+    u = new URL(req.url, 'http://' + host);
+  } catch (err) {
+    socket.destroy();
+    return;
+  }
+  const key = req.headers['sec-websocket-key'];
+  if (u.pathname !== '/cue' || !key) {
+    socket.destroy();
+    return;
+  }
+  const accept = createHash('sha1').update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
+  socket.write(
+    'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ' + accept + '\r\n\r\n'
+  );
+  socket.setNoDelay(true);
+  lastContact = Date.now();
+
+  const rate = Math.max(8000, Math.min(192000, Number(u.searchParams.get('rate')) || 48000));
+  endpointCache = { at: 0, data: null };
+  const go = findGo(windowsEndpoints());
+  const script = join(root, 'tools', 'cue-bridge.ps1');
+  if (!go || !existsSync(script)) {
+    const why = !go ? 'no four-channel controller endpoint' : 'tools/cue-bridge.ps1 missing';
+    log('cue bridge: not started - ' + why);
+    wsSend(socket, 'FAIL ' + why);
+    socket.end();
+    return;
+  }
+  const helper = spawn(
+    'powershell.exe',
+    ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script,
+      '-EndpointId', '{0.0.0.00000000}.' + go.id, '-InRate', String(rate), '-Pair', '2'],
+    { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] }
+  );
+  bridges.add(helper);
+  let said = '';
+  helper.stdout.on('data', (d) => {
+    for (const line of String(d).split(/\r?\n/)) {
+      const t = line.trim();
+      if (!t) continue;
+      if (!said) said = t;
+      log('cue bridge: ' + go.name + ' - ' + t);
+      if (/^(READY|FAIL)/.test(t)) wsSend(socket, t.slice(0, 120));
+    }
+  });
+  helper.stderr.on('data', (d) => {
+    const t = String(d).trim().replace(/\s+/g, ' ');
+    if (t) log('cue bridge stderr: ' + t.slice(0, 300));
+  });
+  helper.stdin.on('error', () => {});
+  helper.on('error', (err) => {
+    log('cue bridge: could not start powershell - ' + err.message);
+    wsSend(socket, 'FAIL could not start powershell');
+    if (!socket.destroyed) socket.end();
+  });
+  helper.on('exit', (code) => {
+    bridges.delete(helper);
+    log('cue bridge: helper exited (' + code + ')');
+    if (!said) wsSend(socket, 'FAIL helper exited (' + code + ')');
+    if (!socket.destroyed) socket.end();
+  });
+
+  let buf = Buffer.alloc(0);
+  const stop = () => {
+    try { helper.stdin.end(); } catch (err) {}
+    setTimeout(() => { try { helper.kill(); } catch (err) {} }, 500);
+  };
+  socket.on('data', (chunk) => {
+    lastContact = Date.now();
+    buf = buf.length ? Buffer.concat([buf, chunk]) : chunk;
+    while (buf.length >= 2) {
+      const op = buf[0] & 0x0f;
+      const masked = (buf[1] & 0x80) !== 0;
+      let len = buf[1] & 0x7f;
+      let off = 2;
+      if (len === 126) {
+        if (buf.length < 4) break;
+        len = buf.readUInt16BE(2);
+        off = 4;
+      } else if (len === 127) {
+        if (buf.length < 10) break;
+        len = Number(buf.readBigUInt64BE(2));
+        off = 10;
+      }
+      const maskAt = off;
+      if (masked) off += 4;
+      if (buf.length < off + len) break;
+      let payload = buf.subarray(off, off + len);
+      if (masked) {
+        payload = Buffer.from(payload);
+        const m0 = buf[maskAt], m1 = buf[maskAt + 1], m2 = buf[maskAt + 2], m3 = buf[maskAt + 3];
+        for (let i = 0; i < payload.length; i++) payload[i] ^= (i & 3) === 0 ? m0 : (i & 3) === 1 ? m1 : (i & 3) === 2 ? m2 : m3;
+      }
+      buf = buf.subarray(off + len);
+      if (op === 0x8) {
+        stop();
+        socket.end();
+        return;
+      }
+      if (op === 0x9) {
+        socket.write(Buffer.concat([Buffer.from([0x8a, payload.length]), payload]));
+        continue;
+      }
+      if ((op === 0x2 || op === 0x0) && payload.length && helper.stdin.writable) helper.stdin.write(payload);
+    }
+  });
+  socket.on('close', stop);
+  socket.on('error', stop);
+});
+process.on('exit', () => { for (const h of bridges) { try { h.kill(); } catch (err) {} } });
+
 for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => { log('stopped by signal'); process.exit(0); });
 // Converted videos live in the temp folder; they leave with the app.
 process.on('exit', wipeMedia);
@@ -348,6 +515,170 @@ function wipeMedia() {
   mediaDir = '';
   mediaFiles.clear();
 }
+
+// ---------------------------------------------------------------------------
+// AI stems. The page uploads a track it has loaded on a deck; it is hashed,
+// and unless the cache already has it, tools/stems.mjs (UVR MDX-Net through
+// onnxruntime-node, DirectML first) separates it into a 4-channel WAV:
+// instrumental on 1-2, vocals on 3-4. One job runs at a time at below-normal
+// priority, so mixing never fights it for the CPU. Results are kept in
+// %LOCALAPPDATA%\TakeDJOver\stems, oldest dropped past STEM_CACHE_BYTES.
+const STEM_MODEL = join(root, 'models', 'UVR-MDX-NET-Inst_HQ_3.onnx');
+const STEM_SCRIPT = join(root, 'tools', 'stems.mjs');
+const STEM_DIR = process.env.LOCALAPPDATA
+  ? join(process.env.LOCALAPPDATA, 'TakeDJOver', 'stems')
+  : join(tmpdir(), 'tdj-stems');
+const STEM_CACHE_BYTES = 6 * 1024 * 1024 * 1024;
+const stemJobs = new Map(); // id -> { state, progress, provider, error, name, src, dir }
+const stemQueue = [];
+let stemRunning = null;
+
+const stemFile = (id) => join(STEM_DIR, id + '.wav');
+const json = (res, code, body) =>
+  res.writeHead(code, { 'content-type': 'application/json', 'cache-control': 'no-store' }).end(JSON.stringify(body));
+
+async function hashFile(file) {
+  return new Promise((ok, bad) => {
+    const h = createHash('sha1');
+    createReadStream(file).on('data', (d) => h.update(d)).on('end', () => ok(h.digest('hex'))).on('error', bad);
+  });
+}
+
+async function handleStems(req, res, url) {
+  const id = String(url.searchParams.get('id') || '').replace(/[^a-f0-9]/g, '');
+  if (url.pathname === '/stems' && req.method === 'POST') {
+    if (req.headers['x-tdj-convert'] !== '1') return json(res, 403, { error: 'forbidden' });
+    if (!existsSync(STEM_MODEL) || !existsSync(STEM_SCRIPT)) {
+      return json(res, 503, { state: 'unavailable', error: 'AI stems are not installed (models/ or tools/stems.mjs missing)' });
+    }
+    const name = String(url.searchParams.get('name') || 'track').replace(/[^a-z0-9._ -]+/gi, '_').slice(-80);
+    const ext = (name.match(/\.[a-z0-9]+$/i) || ['.bin'])[0];
+    let dir = '';
+    try {
+      await mkdir(STEM_DIR, { recursive: true });
+      dir = await mkdtemp(join(tmpdir(), 'tdj-stem-'));
+      const src = join(dir, 'in' + ext);
+      await saveBody(req, src, MAX_UPLOAD);
+      const key = await hashFile(src);
+      if (existsSync(stemFile(key))) {
+        rm(dir, { recursive: true, force: true }).catch(() => {});
+        return json(res, 200, { id: key, state: 'done', cached: true });
+      }
+      const job = stemJobs.get(key);
+      if (job && job.state !== 'failed') {
+        rm(dir, { recursive: true, force: true }).catch(() => {});
+        return json(res, 200, { id: key, state: job.state, progress: job.progress });
+      }
+      stemJobs.set(key, { state: 'queued', progress: 0, name, src, dir });
+      stemQueue.push(key);
+      log('stems: queued ' + name + ' (' + key.slice(0, 10) + ')');
+      runStemQueue();
+      return json(res, 200, { id: key, state: 'queued', progress: 0 });
+    } catch (err) {
+      if (dir) rm(dir, { recursive: true, force: true }).catch(() => {});
+      return json(res, 500, { state: 'failed', error: String(err.message || err) });
+    }
+  }
+  if (url.pathname === '/stems/status') {
+    if (id && existsSync(stemFile(id))) return json(res, 200, { id, state: 'done' });
+    const job = stemJobs.get(id);
+    if (!job) return json(res, 404, { id, state: 'unknown' });
+    return json(res, 200, { id, state: job.state, progress: job.progress, provider: job.provider || '', error: job.error || '' });
+  }
+  if (url.pathname === '/stems/file') {
+    const file = stemFile(id);
+    if (!id || !existsSync(file)) return json(res, 404, { error: 'not ready' });
+    const info = await stat(file);
+    const now = new Date();
+    utimes(file, now, now).catch(() => {});
+    res.writeHead(200, { 'content-type': 'audio/wav', 'content-length': info.size, 'cache-control': 'no-store' });
+    createReadStream(file).pipe(res);
+    return;
+  }
+  json(res, 404, { error: 'unknown stems call' });
+}
+
+async function runStemQueue() {
+  if (stemRunning || !stemQueue.length) return;
+  const key = stemQueue.shift();
+  const job = stemJobs.get(key);
+  if (!job) return runStemQueue();
+  stemRunning = key;
+  job.state = 'working';
+  const t0 = Date.now();
+  const f32 = join(job.dir, 'mix.f32');
+  const part = stemFile(key) + '.part';
+  try {
+    const dec = await runFfmpeg(
+      ['-hide_banner', '-loglevel', 'error', '-y', '-i', job.src, '-vn', '-ac', '2', '-ar', '44100', '-f', 'f32le', f32],
+      CONVERT_TIMEOUT_MS
+    );
+    if (dec.code !== 0) throw new Error('could not decode the track: ' + dec.stderr.slice(-200));
+    const threads = String(Math.max(1, cpus().length - 2));
+    await new Promise((ok, bad) => {
+      const child = spawn(process.execPath, [STEM_SCRIPT, f32, part, STEM_MODEL, '--threads', threads], {
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      job.child = child;
+      try {
+        setPriority(child.pid, osConstants.priority.PRIORITY_BELOW_NORMAL);
+      } catch (err) {}
+      let tail = '';
+      child.stdout.on('data', (d) => {
+        for (const line of String(d).split(/\r?\n/)) {
+          const m = /^PROGRESS ([\d.]+)/.exec(line);
+          if (m) job.progress = Number(m[1]);
+          const done = /^DONE (\S+)/.exec(line);
+          if (done) job.provider = done[1];
+          if (/^FAIL/.test(line)) tail = line.slice(5);
+        }
+      });
+      child.stderr.on('data', (d) => {
+        tail = (tail + ' ' + String(d)).slice(-300);
+      });
+      child.on('error', bad);
+      child.on('exit', (code) => (code === 0 ? ok() : bad(new Error(tail.trim() || 'separation exited ' + code))));
+    });
+    await rename(part, stemFile(key));
+    job.state = 'done';
+    job.progress = 1;
+    log('stems: ' + job.name + ' separated on ' + (job.provider || '?') + ' in ' + ((Date.now() - t0) / 1000).toFixed(1) + ' s');
+    trimStemCache().catch(() => {});
+  } catch (err) {
+    job.state = 'failed';
+    job.error = String(err.message || err).slice(0, 300);
+    log('stems: FAILED for ' + job.name + ' - ' + job.error);
+    rm(part, { force: true }).catch(() => {});
+  } finally {
+    job.child = null;
+    rm(job.dir, { recursive: true, force: true }).catch(() => {});
+    stemRunning = null;
+    runStemQueue();
+  }
+}
+
+async function trimStemCache() {
+  const names = (await readdir(STEM_DIR)).filter((n) => n.endsWith('.wav'));
+  const files = [];
+  for (const n of names) {
+    const st = await stat(join(STEM_DIR, n));
+    files.push({ path: join(STEM_DIR, n), size: st.size, at: st.mtimeMs });
+  }
+  let total = files.reduce((a, f) => a + f.size, 0);
+  files.sort((a, b) => a.at - b.at);
+  while (total > STEM_CACHE_BYTES && files.length > 1) {
+    const f = files.shift();
+    await rm(f.path, { force: true });
+    total -= f.size;
+  }
+}
+
+process.on('exit', () => {
+  for (const job of stemJobs.values()) {
+    try { if (job.child) job.child.kill(); } catch (err) {}
+  }
+});
 
 function saveBody(req, file, limit) {
   return new Promise((ok, bad) => {

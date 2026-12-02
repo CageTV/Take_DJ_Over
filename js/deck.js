@@ -24,6 +24,8 @@
       this.engine = app.engine;
       this.track = null;
       this.buffer = null;
+      this.aiBuffer = null;
+      this.aiState = null;
       this.duration = 0;
       this.bpm = 0;
       this.firstBeat = 0;
@@ -106,6 +108,30 @@
       this.meterR = ctx.createAnalyser();
       this.meterL.fftSize = 1024;
       this.meterR.fftSize = 1024;
+
+      // AI stems: once the launcher has separated the track, the deck plays a
+      // 4-channel copy of it (instrumental 1-2, vocals 3-4) through the same
+      // transport, so loops, scratching, sync and cues stay in step. The two
+      // pairs are levelled here and summed back into the normal chain.
+      this.aiBuffer = null;
+      this.aiState = null;
+      this.aiIn = ctx.createGain();
+      this.aiIn.channelCount = 4;
+      this.aiIn.channelCountMode = 'explicit';
+      this.aiIn.channelInterpretation = 'discrete';
+      this.aiSplit = ctx.createChannelSplitter(4);
+      this.aiIn.connect(this.aiSplit);
+      const pair = (a, b) => {
+        const m = ctx.createChannelMerger(2);
+        this.aiSplit.connect(m, a, 0);
+        this.aiSplit.connect(m, b, 1);
+        const g = ctx.createGain();
+        m.connect(g);
+        g.connect(this.srcGain);
+        return g;
+      };
+      this.aiInstGain = pair(0, 1);
+      this.aiVocGain = pair(2, 3);
 
       // source -> [keylock] -> trim -> EQ -> filter -> FX -> channel -> crossfader
       if (this.engine.pitchAvailable) {
@@ -246,12 +272,18 @@
         node.connect(this.stemMerge, 0, 1);
       });
       this.stemMerge.connect(this.stemSum);
-      this.stemSum.connect(this.eq.low);
+      this._buildEqModes(ctx);
+      this.eqPathIn.classic.connect(this.eq.low);
       this.eq.low.connect(this.eq.mid);
       this.eq.mid.connect(this.eq.high);
-      this.eq.high.connect(this.filterLP);
+      this.eq.high.connect(this.eqOut);
+      this.eqOut.connect(this.filterLP);
       this.filterLP.connect(this.filterHP);
-      this.filterHP.connect(this.fx.input);
+      // MIX FX (VirtualDJ's one-knob colour effect): its own filter pair, an
+      // effect unit and a noise riser, between the deck filter and the deck FX.
+      this._buildMixFx(ctx);
+      this.filterHP.connect(this.mixLP);
+      this.mixFxOut.connect(this.fx.input);
       this.fx.output.connect(this.chGain);
       this.chGain.connect(this.xfGain);
       // PFL never takes a deck out of the master: cueing is a listen-only tap,
@@ -290,6 +322,8 @@
       this.scratching = false;
       this.track = track;
       this.buffer = track.buffer;
+      this.aiBuffer = null;
+      this.aiState = null;
       this.duration = track.buffer.duration;
       this.bpm = track.bpm || 0;
       this.firstBeat = track.firstBeat || 0;
@@ -428,7 +462,7 @@
       }
 
       const src = ctx.createBufferSource();
-      src.buffer = this.buffer;
+      src.buffer = this.aiBuffer || this.buffer;
       src.playbackRate.value = this.segRate;
       if (this.loop.active) {
         src.loop = true;
@@ -444,7 +478,7 @@
         g.gain.value = 1;
       }
       src.connect(g);
-      g.connect(this.srcGain);
+      g.connect(src.buffer === this.aiBuffer && this.aiBuffer ? this.aiIn : this.srcGain);
       src.start(start, U.clamp(offset, 0, Math.max(0, this.duration - 0.002)));
       src.onended = () => {
         if (this.src === src) {
@@ -884,6 +918,198 @@
       this.app.onDeckState(this);
     }
 
+    /* ---------------------------------------------------------- MIX FX */
+
+    _buildMixFx(ctx) {
+      this.mixLP = ctx.createBiquadFilter();
+      this.mixLP.type = 'lowpass';
+      this.mixLP.frequency.value = 21000;
+      this.mixLP.Q.value = 1.2;
+      this.mixHP = ctx.createBiquadFilter();
+      this.mixHP.type = 'highpass';
+      this.mixHP.frequency.value = 20;
+      this.mixHP.Q.value = 1.2;
+      this.mixFx = new DJ.FXUnit(ctx);
+      this.mixFxOut = ctx.createGain();
+      this.mixLP.connect(this.mixHP);
+      this.mixHP.connect(this.mixFx.input);
+      this.mixFx.output.connect(this.mixFxOut);
+      // noise: a looping white-noise buffer through a swept band-pass
+      const len = ctx.sampleRate * 2;
+      const nb = ctx.createBuffer(2, len, ctx.sampleRate);
+      for (let c = 0; c < 2; c++) {
+        const d = nb.getChannelData(c);
+        for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+      }
+      this.mixNoiseBuf = nb;
+      this.mixNoiseBP = ctx.createBiquadFilter();
+      this.mixNoiseBP.type = 'bandpass';
+      this.mixNoiseBP.Q.value = 1.4;
+      this.mixNoiseGain = ctx.createGain();
+      this.mixNoiseGain.gain.value = 0;
+      this.mixNoiseBP.connect(this.mixNoiseGain);
+      this.mixNoiseGain.connect(this.mixFxOut);
+      this.mixNoiseSrc = null;
+      this.mixFxType = 'none';
+      this.mixFxValue = 0;
+    }
+
+    // type: none | filter | echo | reverb | roll | noise | echoout
+    setMixFxType(type) {
+      this.mixFxType = type || 'none';
+      const unit = { echo: 'DELAY', echoout: 'DELAY', reverb: 'REVERB', roll: 'STUTTER' }[this.mixFxType] || 'NONE';
+      if (this.mixFx.type !== unit) this.mixFx.setType(unit);
+      this.setMixFx(this.mixFxValue);
+    }
+
+    // v: -1 .. 1, centre off. Filter: left low-pass, right high-pass. Noise:
+    // left a low rumble, right a high hiss. The rest use how far it is turned.
+    setMixFx(v) {
+      v = U.clamp(v || 0, -1, 1);
+      this.mixFxValue = v;
+      const ctx = this.engine.ctx;
+      const t = ctx.currentTime;
+      const a = Math.abs(v) < 0.03 ? 0 : Math.abs(v);
+      const type = this.mixFxType;
+      const lp = type === 'filter' && v < 0 ? 21000 * Math.pow(250 / 21000, a) : 21000;
+      const hp = type === 'filter' && v > 0 ? 20 * Math.pow(6000 / 20, a) : 20;
+      this.mixLP.frequency.setTargetAtTime(lp, t, 0.02);
+      this.mixHP.frequency.setTargetAtTime(hp, t, 0.02);
+      const unitOn = type === 'echo' || type === 'reverb' || type === 'roll' || type === 'echoout';
+      if (this.bpm) this.mixFx.setBpm(this.bpm * (this.rate || 1));
+      this.mixFx.setAmount(unitOn ? a : 0);
+      if (type === 'echoout') this.mixFx.dry.gain.setTargetAtTime(1 - a, t, 0.03);
+      // noise riser
+      if (type === 'noise' && a > 0) {
+        if (!this.mixNoiseSrc) {
+          const n = ctx.createBufferSource();
+          n.buffer = this.mixNoiseBuf;
+          n.loop = true;
+          n.connect(this.mixNoiseBP);
+          n.start();
+          this.mixNoiseSrc = n;
+        }
+        this.mixNoiseBP.frequency.setTargetAtTime(v < 0 ? 900 - 700 * a : 1500 + 9000 * a, t, 0.03);
+        this.mixNoiseGain.gain.setTargetAtTime(0.22 * a, t, 0.03);
+      } else {
+        this.mixNoiseGain.gain.setTargetAtTime(0, t, 0.03);
+        if (this.mixNoiseSrc && a === 0) {
+          const n = this.mixNoiseSrc;
+          this.mixNoiseSrc = null;
+          setTimeout(() => {
+            try {
+              n.stop();
+              n.disconnect();
+            } catch (err) {}
+          }, 200);
+        }
+      }
+    }
+
+    /* --------------------------------------------------------- EQ modes */
+
+    // VirtualDJ's three EQ modes, all played on the same three knobs:
+    //   classic   HIGH / MID / LOW      shelving EQ (traditional, frequency only)
+    //   ezremix   VOCAL / INSTRU / BEAT the centre of the vocal range, the music
+    //                                   around it, and the kick + hats
+    //   modern    HIHAT / MEL-VOX / KICK a hard three-way split: each band can be
+    //                                   killed cleanly on its own
+    // VirtualDJ separates stems with a model; nothing like that runs live in a
+    // web page, so EZRemix and ModernEQ are built from Linkwitz-Riley band splits
+    // and centre/side. Every path adds back to the track with the knobs centred.
+    _buildEqModes(ctx) {
+      const mk = (v) => {
+        const g = ctx.createGain();
+        g.gain.value = v;
+        return g;
+      };
+      // 4th-order Linkwitz-Riley stage (two Butterworth biquads; Web Audio reads
+      // a low/high-pass Q in dB, -3.01 dB = Q 0.7071).
+      const lr4 = (src, type, hz) => {
+        const a = ctx.createBiquadFilter();
+        const b = ctx.createBiquadFilter();
+        [a, b].forEach((f) => {
+          f.type = type;
+          f.frequency.value = hz;
+          f.Q.value = -3.0103;
+        });
+        src.connect(a);
+        a.connect(b);
+        return b;
+      };
+      this.eqOut = ctx.createGain();
+      this.eqMode = 'classic';
+      this.eqPathIn = { classic: mk(1), ezremix: mk(0), modern: mk(0) };
+      Object.keys(this.eqPathIn).forEach((k) => this.stemSum.connect(this.eqPathIn[k]));
+      this.eqSlot = {
+        ezremix: { high: mk(1), mid: mk(1), low: mk(1) },
+        modern: { high: mk(1), mid: mk(1), low: mk(1) },
+      };
+      ['ezremix', 'modern'].forEach((m) => {
+        const sl = this.eqSlot[m];
+        [sl.high, sl.mid, sl.low].forEach((g) => g.connect(this.eqOut));
+      });
+
+      // ModernEQ: KICK < 150 Hz | MEL/VOX 150 Hz - 5 kHz | HIHAT > 5 kHz.
+      {
+        const inN = this.eqPathIn.modern;
+        const sl = this.eqSlot.modern;
+        lr4(inN, 'lowpass', 150).connect(sl.low);
+        const rest = lr4(inN, 'highpass', 150);
+        lr4(rest, 'lowpass', 5000).connect(sl.mid);
+        lr4(rest, 'highpass', 5000).connect(sl.high);
+      }
+
+      // EZRemix: BEAT = below 180 Hz + above 6 kHz (kick, bass, hats, snare
+      // crack); VOCAL = the centre of 180 Hz - 6 kHz; INSTRU = the sides of it.
+      {
+        const inN = this.eqPathIn.ezremix;
+        const sl = this.eqSlot.ezremix;
+        lr4(inN, 'lowpass', 180).connect(sl.low);
+        const rest = lr4(inN, 'highpass', 180);
+        lr4(rest, 'highpass', 6000).connect(sl.low);
+        const band = lr4(rest, 'lowpass', 6000);
+        const sp = ctx.createChannelSplitter(2);
+        band.connect(sp);
+        // centre = (L + R) / 2, on both sides
+        const mid = mk(0.5);
+        sp.connect(mid, 0);
+        sp.connect(mid, 1);
+        const vocM = ctx.createChannelMerger(2);
+        mid.connect(vocM, 0, 0);
+        mid.connect(vocM, 0, 1);
+        vocM.connect(sl.high);
+        // side = (L - R) / 2 on the left and its negative on the right, so
+        // centre + side rebuilds each channel exactly
+        const side = mk(0.5);
+        const invR = mk(-1);
+        sp.connect(side, 0);
+        sp.connect(invR, 1);
+        invR.connect(side);
+        const sideNeg = mk(-1);
+        side.connect(sideNeg);
+        const instM = ctx.createChannelMerger(2);
+        side.connect(instM, 0, 0);
+        sideNeg.connect(instM, 0, 1);
+        instM.connect(sl.mid);
+      }
+    }
+
+    setEqMode(mode) {
+      mode = mode === 'ezremix' || mode === 'modern' ? mode : 'classic';
+      this.eqMode = mode;
+      if (!this.eqPathIn) return mode;
+      const t = this.engine.ctx.currentTime;
+      Object.keys(this.eqPathIn).forEach((k) => {
+        const p = this.eqPathIn[k].gain;
+        p.cancelScheduledValues(t);
+        p.setValueAtTime(p.value, t);
+        p.linearRampToValueAtTime(k === mode ? 1 : 0, t + 0.06);
+      });
+      this._applyAiGains();
+      return mode;
+    }
+
     // Knob position -> band gain. The centre detent is 0 dB, the far left kills
     // the band. A killed band stays dead whatever the knob says, as on a mixer.
     setEQ(band, v) {
@@ -896,7 +1122,17 @@
       this.eqValues[band] = v;
       this.eqDb[band] = this.eqKilled[band] ? -Infinity : eqDbFor(v);
       const gain = this.eqDb[band] === -Infinity ? 0 : U.dbToGain(this.eqDb[band]);
-      node.gain.setTargetAtTime(gain, this.engine.ctx.currentTime, 0.02);
+      const t = this.engine.ctx.currentTime;
+      // A shelf or peaking biquad takes its gain in dB, not as a multiplier:
+      // feeding it the linear value made a full kill read as 0 dB (no change)
+      // and a full boost as about +4 dB. -40 dB is a kill for a shelf.
+      const shelfDb = isFinite(this.eqDb[band]) ? Math.max(-40, this.eqDb[band]) : -40;
+      node.gain.setTargetAtTime(shelfDb, t, 0.02);
+      // The same knob drives the band of whichever EQ mode is playing.
+      if (this.eqSlot) {
+        ['ezremix', 'modern'].forEach((m) => this.eqSlot[m][band].gain.setTargetAtTime(gain, t, 0.02));
+      }
+      if (this.aiBuffer) this._applyAiGains();
     }
 
     // Right-clicking a band kills it; the same click brings it back. Its knob
@@ -908,7 +1144,8 @@
       const at = (this.eqValues && this.eqValues[band]) || 0.5;
       this.setEQ(band, at);
       U.toast(
-        'Deck ' + this.id + ' ' + band.toUpperCase() + ' EQ ' + (this.eqKilled[band] ? 'killed' : 'back'),
+        'Deck ' + this.id + ' ' + (this.app.eqLabel ? this.app.eqLabel(band) : band.toUpperCase()) + ' ' +
+          (this.eqKilled[band] ? 'killed' : 'back'),
         'ok'
       );
       return this.eqKilled[band];
@@ -948,10 +1185,15 @@
       }
       const next = this.stemMode === mode ? 'off' : mode;
       this.setStem(next);
+      const ai = !!this.aiBuffer;
+      const busy = !ai && this.aiState && /queued|working|uploading|loading/.test(this.aiState.state)
+        ? ' (AI stems ' + Math.round((this.aiState.progress || 0) * 100) + '% - filter version until then)'
+        : '';
       U.toast(
         'Deck ' + this.id + ': ' +
-          (next === 'acapella' ? 'ACAPELLA — vocal band of the centre, music cut' :
-            next === 'instrumental' ? 'INSTRUMENTAL — vocal cancelled, music kept' : 'full track'),
+          (next === 'acapella' ? (ai ? 'ACAPELLA — AI vocals only' : 'ACAPELLA — vocal band of the centre, music cut') :
+            next === 'instrumental' ? (ai ? 'INSTRUMENTAL — AI, vocals removed' : 'INSTRUMENTAL — vocal cancelled, music kept') :
+            'full track') + (next === 'off' ? '' : busy),
         'ok'
       );
     }
@@ -981,11 +1223,54 @@
         param.setValueAtTime(to, t + 0.05);
       };
       const bank = this.stemsEngaged();
+      // With AI stems the split is done by the 4-channel buffer, so the track
+      // stays on the dry path and only the two stem levels change.
+      const ai = !!this.aiBuffer;
       ramp(this.bankOut.gain, bank ? 1 : 0);
-      ramp(this.stemDry.gain, !bank && this.stemMode === 'off' ? 1 : 0);
-      ramp(this.stemAcap.gain, !bank && this.stemMode === 'acapella' ? 1 : 0);
-      ramp(this.stemInst.gain, !bank && this.stemMode === 'instrumental' ? 1 : 0);
-      ramp(this.stemBass.gain, !bank && this.stemMode === 'instrumental' ? 1 : 0);
+      ramp(this.stemDry.gain, !bank && (ai || this.stemMode === 'off') ? 1 : 0);
+      ramp(this.stemAcap.gain, !bank && !ai && this.stemMode === 'acapella' ? 1 : 0);
+      ramp(this.stemInst.gain, !bank && !ai && this.stemMode === 'instrumental' ? 1 : 0);
+      ramp(this.stemBass.gain, !bank && !ai && this.stemMode === 'instrumental' ? 1 : 0);
+      this._applyAiGains();
+    }
+
+    // Vocal and instrumental levels of the AI stems: the ACAPELLA / INSTRUMENTAL
+    // buttons, times the EZRemix VOCAL / INSTRU knobs while that EQ mode is on.
+    _applyAiGains() {
+      if (!this.aiVocGain) return;
+      const t = this.engine.ctx.currentTime;
+      const knob = (band) => {
+        if (!this.aiBuffer || this.eqMode !== 'ezremix') return 1;
+        const db = this.eqDb ? this.eqDb[band] : 0;
+        return db === -Infinity ? 0 : U.dbToGain(db || 0);
+      };
+      const voc = (this.stemMode === 'instrumental' ? 0 : 1) * knob('high');
+      const inst = (this.stemMode === 'acapella' ? 0 : 1) * knob('mid');
+      this.aiVocGain.gain.setTargetAtTime(voc, t, 0.015);
+      this.aiInstGain.gain.setTargetAtTime(inst, t, 0.015);
+      // EZRemix's own centre/side split stands aside while real stems do its job.
+      if (this.eqSlot) {
+        const sl = this.eqSlot.ezremix;
+        const g = (band) => {
+          if (this.aiBuffer) return 1;
+          const db = this.eqDb ? this.eqDb[band] : 0;
+          return db === -Infinity ? 0 : U.dbToGain(db || 0);
+        };
+        sl.high.gain.setTargetAtTime(g('high'), t, 0.015);
+        sl.mid.gain.setTargetAtTime(g('mid'), t, 0.015);
+      }
+    }
+
+    // The launcher's separation arrived: switch the deck to the 4-channel copy.
+    // A playing deck crossfades onto it at the same position.
+    setAiBuffer(buf) {
+      if (!buf || !this.buffer) return false;
+      this.aiBuffer = buf;
+      this.aiState = { state: 'done', progress: 1 };
+      if (this.playing && !this.scratching) this._startSource(this.position, false);
+      this._routeStemPath();
+      this.app.onDeckState(this);
+      return true;
     }
 
     setStemMute(name, on) {
@@ -1074,14 +1359,14 @@
       const start = U.clamp(pos - dur * 0.45, 0, Math.max(0, this.duration - dur));
       const now = ctx.currentTime + 0.002;
       const s = ctx.createBufferSource();
-      s.buffer = this.buffer;
+      s.buffer = this.aiBuffer || this.buffer;
       s.playbackRate.value = rate;
       const g = ctx.createGain();
       g.gain.setValueAtTime(0.0001, now);
       g.gain.linearRampToValueAtTime(0.9, now + dur * 0.25);
       g.gain.linearRampToValueAtTime(0.0001, now + dur);
       s.connect(g);
-      g.connect(this.srcGain);
+      g.connect(this.aiBuffer ? this.aiIn : this.srcGain);
       s.start(now, start, dur);
       s.onended = () => {
         try {

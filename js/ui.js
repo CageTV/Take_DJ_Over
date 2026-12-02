@@ -141,18 +141,23 @@
       this.value = opts.value != null ? opts.value : this.min;
       this.default = opts.default != null ? opts.default : this.value;
       this.horizontal = !!opts.horizontal;
+      // split: a crossfader. The left side of the line is deck A's colour, the
+      // right side deck B's, and the side the cap favours glows brighter.
+      this.split = !!opts.split && this.horizontal;
       this.snap = opts.snap || 0;
       this.onChange = opts.onChange || function () {};
       this.dragging = false;
       this.el = U.h(
         '<div class="fader-wrap"' + (opts.midi ? ' data-midi="' + opts.midi + '"' : '') + '>' +
-          '<div class="fader' + (this.horizontal ? ' horizontal' : '') + '">' +
-          '<div class="track"></div><div class="fill"></div><div class="cap"></div>' +
+          '<div class="fader' + (this.horizontal ? ' horizontal' : '') + (this.split ? ' xsplit' : '') + '">' +
+          '<div class="track"></div><div class="fill"></div>' + (this.split ? '<div class="fill-b"></div>' : '') +
+          '<div class="cap"></div>' +
           (this.snap && !this.horizontal ? '<div class="fader-center-mark"></div>' : '') +
           '</div></div>'
       );
       this.faderEl = this.el.querySelector('.fader');
       this.fill = this.el.querySelector('.fill');
+      this.fillB = this.el.querySelector('.fill-b');
       this.cap = this.el.querySelector('.cap');
       this._bind();
       this.set(this.value, true);
@@ -214,8 +219,23 @@
       const f = (this.value - this.min) / span;
       if (this.horizontal) {
         this.cap.style.left = (f * 100).toFixed(2) + '%';
-        this.fill.style.width = (f * 100).toFixed(2) + '%';
-        this.fill.style.left = '0';
+        if (this.split) {
+          // Line from the left end to the cap in A's colour, cap to the right
+          // end in B's. Moving either way both sides stay lit; the favoured
+          // deck's side is the brighter one.
+          const pct = (f * 100).toFixed(2);
+          this.fill.style.left = '8px';
+          this.fill.style.width = 'calc((100% - 16px) * ' + f.toFixed(4) + ')';
+          this.fillB.style.left = 'calc(8px + (100% - 16px) * ' + f.toFixed(4) + ')';
+          this.fillB.style.right = '8px';
+          this.fillB.style.width = 'auto';
+          this.fill.style.opacity = (0.35 + 0.65 * Math.min(1, (1 - f) * 2)).toFixed(3);
+          this.fillB.style.opacity = (0.35 + 0.65 * Math.min(1, f * 2)).toFixed(3);
+          this.faderEl.style.setProperty('--xf', pct);
+        } else {
+          this.fill.style.width = (f * 100).toFixed(2) + '%';
+          this.fill.style.left = '0';
+        }
       } else {
         this.cap.style.top = ((1 - f) * 100).toFixed(2) + '%';
         this.fill.style.height = (f * 100).toFixed(2) + '%';

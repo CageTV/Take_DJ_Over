@@ -74,6 +74,7 @@
       // four channels of it, so the mix and the cue each keep a full stereo pair
       // with no second output and no panning of either one.
       this.cueJack = false;
+      this.cueBridge = false;
       this.cueMerge = null;
       this.cueJackSwap = false;
       this._directOut = false;
@@ -352,6 +353,9 @@
       if (!ctx) return false;
       if (on) {
         if (this.cueJack) return true;
+        // While the cue bridge carries the headphones, the in-browser pair must
+        // stay off: on the Go's 3.1 layout it would fold PFL into the room.
+        if (this.cueBridge) return false;
         let ok = false;
         try {
           if (this.maxChannels >= 4) {
@@ -405,6 +409,80 @@
       return true;
     }
 
+    /* -------------------------------------------------------- cue bridge */
+
+    // The Go's driver only takes its 3.1 layout and Chrome folds channels 3-4
+    // into 1-2 on it, so the page cannot reach the headphone pair. The cue bus
+    // is streamed to the launcher instead, which writes it into channels 3-4 in
+    // the endpoint's own format. The card's in-browser pair is switched off so
+    // nothing of the cue can fold into the room.
+    async setCueBridge(on) {
+      const ctx = this.ctx;
+      if (!ctx) return false;
+      if (!on) {
+        if (this.cueTap) {
+          try { this.cueTap.port.postMessage({ stop: true }); } catch (err) {}
+          try { this.cuePan.disconnect(this.cueTap); } catch (err) {}
+          try { this.cueTap.disconnect(); } catch (err) {}
+          this.cueTap = null;
+        }
+        if (this.cueWorker) {
+          try { this.cueWorker.postMessage({ close: true }); } catch (err) {}
+          setTimeout(() => { try { this.cueWorker && this.cueWorker.terminate(); } catch (err) {} }, 300);
+        }
+        this.cueWorker = null;
+        this.cueBridge = false;
+        return true;
+      }
+      if (this.cueBridge) return true;
+      if (this.cueJack) this.setCueJack(false);
+      await ctx.audioWorklet.addModule('js/worklets/cue-tap.js');
+      const node = new AudioWorkletNode(ctx, 'cue-tap', {
+        numberOfInputs: 1,
+        numberOfOutputs: 1,
+        outputChannelCount: [1],
+        channelCount: 2,
+        channelCountMode: 'explicit',
+        channelInterpretation: 'discrete',
+      });
+      this.cuePan.connect(node);
+      node.connect(this.meterSink);
+      const worker = new Worker('js/cue-worker.js');
+      const chan = new MessageChannel();
+      node.port.postMessage({ port: chan.port1 }, [chan.port1]);
+      worker.postMessage({ port: chan.port2 }, [chan.port2]);
+      this.cueTap = node;
+      this.cueWorker = worker;
+      const result = await new Promise((resolve) => {
+        const timer = setTimeout(() => resolve({ ok: false, text: 'no answer from the launcher in 20 s' }), 20000);
+        worker.onmessage = (e) => {
+          const d = e.data || {};
+          if (d.state === 'msg' && /^READY/.test(d.text)) {
+            clearTimeout(timer);
+            resolve({ ok: true, text: d.text });
+          } else if (d.state === 'msg' && /^FAIL/.test(d.text)) {
+            clearTimeout(timer);
+            resolve({ ok: false, text: d.text });
+          } else if (d.state === 'closed') {
+            clearTimeout(timer);
+            resolve({ ok: false, text: this.cueBridge ? 'connection closed' : 'launcher refused the connection' });
+            if (this.cueBridge) {
+              this.cueBridge = false;
+              if (typeof this.onCueBridgeLost === 'function') this.onCueBridgeLost();
+            }
+          }
+        };
+        worker.postMessage({ url: 'ws://' + location.host + '/cue?rate=' + Math.round(ctx.sampleRate) });
+      });
+      this.cueBridgeInfo = result.text;
+      if (!result.ok) {
+        await this.setCueBridge(false);
+        return false;
+      }
+      this.cueBridge = true;
+      return true;
+    }
+
     // A tone on each route, so every socket can be told apart by ear without
     // loading a track. 440 Hz follows the master, 880 Hz follows the cue, wherever
     // the cue is going: the card's second pair, a chosen output, or split cue.
@@ -452,7 +530,10 @@
         where.cue = swap ? 'pair 1' : 'pair 2';
       } else {
         tone(440, ctx.destination);
-        if (this.cueDeviceId) {
+        if (this.cueBridge) {
+          tone(880, this.cuePan);
+          where.cue = 'the Go headphone jack (cue bridge)';
+        } else if (this.cueDeviceId) {
           tone(880, this.cueStream);
           where.cue = this.cueDeviceLabel || 'the chosen output';
         } else if (this.splitCue) {

@@ -46,6 +46,14 @@ $required = @(
   "$root/media/icon-round.png"
   "$root/runtime/node.exe"
   "$root/runtime/ffmpeg.exe"
+  "$root/js/stems.js"
+  "$root/js/tags.js"
+  "$root/tools/stems.mjs"
+  "$root/models/UVR-MDX-NET-Inst_HQ_3.onnx"
+  "$root/vendor/node_modules/onnxruntime-node/dist/index.js"
+  "$root/vendor/node_modules/onnxruntime-node/bin/napi-v6/win32/x64/onnxruntime_binding.node"
+  "$root/vendor/node_modules/onnxruntime-node/bin/napi-v6/win32/x64/onnxruntime.dll"
+  "$root/vendor/node_modules/onnxruntime-common/dist/cjs/index.js"
 )
 
 $missing = @($required | Where-Object { -not $length.ContainsKey($_) })

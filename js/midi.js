@@ -117,6 +117,23 @@
     'ch16:note:73': 'app:vinyl',
   };
 
+  // Mixtrack Go lights, as [channel, note]. Each light sits on its own button's
+  // note (deck A ch1 / deck B ch2, pads ch5 / ch6, mixer ch16); 127 lights it
+  // and 0 puts it out. The VirtualDJ mapping lists these same lights: PLAY, CUE,
+  // SYNC, PFL, LOAD, FADE FX, ACAPELLA, INSTRUMENTAL and the pads.
+  const GO_LEDS = {
+    deck: {
+      play: (id) => [id === 'A' ? 1 : 2, 0],
+      cue: (id) => [id === 'A' ? 1 : 2, 1],
+      sync: (id) => [id === 'A' ? 1 : 2, 2],
+      pfl: (id) => [id === 'A' ? 1 : 2, 27],
+      acapella: (id) => [id === 'A' ? 1 : 2, 70],
+      instrumental: (id) => [id === 'A' ? 1 : 2, 72],
+    },
+    pad: (id, i) => [id === 'A' ? 5 : 6, 20 + i],
+    mixer: { loadA: [16, 2], loadB: [16, 3], fadefx: [16, 70] },
+  };
+
   class MIDI {
     constructor(app) {
       this.app = app;
@@ -155,8 +172,17 @@
         this.status = this.inputs.length ? 'ready' : 'no-devices';
         return true;
       }
+      // SysEx is asked for so the Go can be woken out of its demo light show
+      // (see wakeController). Chrome asks the person once; if they say no, MIDI
+      // still opens without it and only the wake-up message is lost.
       try {
-        this.access = await navigator.requestMIDIAccess({ sysex: false });
+        try {
+          this.access = await navigator.requestMIDIAccess({ sysex: true });
+          this.sysex = true;
+        } catch (e) {
+          this.access = await navigator.requestMIDIAccess({ sysex: false });
+          this.sysex = false;
+        }
       } catch (err) {
         this.status = 'denied';
         console.warn('[midi] access denied:', err && err.message);
@@ -179,6 +205,7 @@
       this.status = this.inputs.length ? 'ready' : 'no-devices';
       this.reportDevices();
       this.autoMap();
+      this.wakeController();
       if (this.app.onMidiChange) this.app.onMidiChange();
     }
 
@@ -484,6 +511,93 @@
       this.logLine(line);
     }
 
+    /* ------------------------------------------------- Mixtrack Go lights */
+
+    // Out of the box the Go runs a demo light show ("Vegas mode") until DJ
+    // software takes it over. Serato/Traktor do that with the universal MIDI
+    // Device Identity Request; the show stops and the lights are the software's.
+    // After that every light is set from the console's state and re-sent only
+    // when it changes.
+    goOutput() {
+      const outs = this.outputs || [];
+      return outs.find((o) => /mixtrack/i.test(o.name || '')) || null;
+    }
+
+    wakeController() {
+      const out = this.goOutput();
+      // Only a port that names itself a Mixtrack: these notes mean nothing to
+      // another controller. (Windows names it "Numark MixTrack Go".)
+      const isGo = out && /mixtrack/i.test(out.name || '');
+      if (!isGo) {
+        this.goOut = null;
+        return;
+      }
+      if (this.goOut === out) return;
+      this.goOut = out;
+      this.ledState = {};
+      let woke = 'not sent (SysEx not allowed)';
+      if (this.sysex) {
+        try {
+          out.send([0xf0, 0x7e, 0x00, 0x06, 0x01, 0xf7]);
+          out.send([0xf0, 0x7e, 0x7f, 0x06, 0x01, 0xf7]);
+          woke = 'sent';
+        } catch (err) {
+          woke = 'failed: ' + err.message;
+        }
+      }
+      // Every light dark first, so nothing of the demo is left lit.
+      Object.keys(GO_LEDS.deck).forEach((k) => ['A', 'B'].forEach((id) => this._goLed(id + k, GO_LEDS.deck[k](id), false, true)));
+      ['A', 'B'].forEach((id) => [0, 1, 2, 3].forEach((i) => this._goLed(id + 'pad' + i, GO_LEDS.pad(id, i), false, true)));
+      Object.keys(GO_LEDS.mixer).forEach((k) => this._goLed(k, GO_LEDS.mixer[k], false, true));
+      this.logLine('midi: Mixtrack Go lights taken over - wake-up ' + woke + ' (' + (out.name || 'output') + ')');
+      this.updateLeds();
+    }
+
+    _goLed(key, def, on, force) {
+      if (!this.goOut || !def) return;
+      if (!force && this.ledState[key] === on) return;
+      this.ledState[key] = on;
+      try {
+        this.goOut.send([0x90 + def[0] - 1, def[1], on ? 0x7f : 0x00]);
+      } catch (err) {}
+    }
+
+    // Called a few times a second by the app.
+    updateLeds() {
+      if (!this.goOut) return;
+      const app = this.app;
+      if (!app || !app.decks) return;
+      ['A', 'B'].forEach((id) => {
+        const d = app.decks && app.decks[id];
+        if (!d) return;
+        const other = app.decks[id === 'A' ? 'B' : 'A'];
+        const loaded = !!d.buffer;
+        const synced = loaded && other && other.buffer && d.bpm && other.bpm &&
+          Math.abs(d.effectiveBpm - other.effectiveBpm) < 0.05;
+        const st = {
+          play: loaded && !!d.playing,
+          cue: loaded && !d.playing,
+          sync: !!synced,
+          pfl: !!d.cueOn,
+          acapella: d.stemMode === 'acapella',
+          instrumental: d.stemMode === 'instrumental',
+        };
+        Object.keys(st).forEach((k) => this._goLed(id + k, GO_LEDS.deck[k](id), st[k]));
+        const bank = (d.midiPadBank || 0) * 4;
+        for (let i = 0; i < 4; i++) {
+          let on = false;
+          const mode = d.padMode || 'hotcue';
+          if (mode === 'hotcue') on = !!(d.hotcues && d.hotcues[bank + i] != null);
+          else if (mode === 'loop') on = !!(d.loop && d.loop.active);
+          else if (mode === 'stems') on = d.stemMode !== 'off' || (d.stemMutes && Object.values(d.stemMutes).some(Boolean));
+          this._goLed(id + 'pad' + i, GO_LEDS.pad(id, i), on);
+        }
+      });
+      this._goLed('loadA', GO_LEDS.mixer.loadA, !!(app.decks.A && app.decks.A.buffer));
+      this._goLed('loadB', GO_LEDS.mixer.loadB, !!(app.decks.B && app.decks.B.buffer));
+      this._goLed('fadefx', GO_LEDS.mixer.fadefx, !!app.fadeFxOn);
+    }
+
     /* ------------------------------------------------------- LED feedback */
 
     // The light for an action, as the mapping describes it: its own status byte,
@@ -515,6 +629,9 @@
     }
 
     feedbackFor(action) {
+      // The Go's lights follow the console's state (updateLeds); a 90 ms flash
+      // would switch a lit PLAY or PFL off under the person's finger.
+      if (this.goOut) return;
       if (!this.feedback || !this.outputs.length) return;
       const led = this.leds[action];
       if (led) {

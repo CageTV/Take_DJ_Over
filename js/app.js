@@ -91,6 +91,36 @@
       title: 'Instrument Echo, 1/2 beat, on the instrument band only',
     },
   ];
+  // VirtualDJ's MIX FX list: one effect for both decks, one knob per deck.
+  const MIX_FX = [
+    { id: 'none', label: 'none' },
+    { id: 'filter', label: 'filter' },
+    { id: 'echo', label: 'echo' },
+    { id: 'reverb', label: 'reverb' },
+    { id: 'roll', label: 'loop roll' },
+    { id: 'noise', label: 'noise' },
+    { id: 'echoout', label: 'echo out' },
+  ];
+
+  // VirtualDJ's three EQ modes, played on the same three knobs (top to bottom).
+  const EQ_MODES = {
+    classic: {
+      name: 'Disabled',
+      blurb: 'traditional frequency-only EQs',
+      bands: { high: 'HIGH', mid: 'MID', low: 'LOW' },
+    },
+    ezremix: {
+      name: 'EZRemix',
+      blurb: 'simple and playful for cool remixes',
+      bands: { high: 'VOCAL', mid: 'INSTRU', low: 'BEAT' },
+    },
+    modern: {
+      name: 'ModernEQ',
+      blurb: 'drop-in EQ replacement for experienced DJs',
+      bands: { high: 'HIHAT', mid: 'MEL/VOX', low: 'KICK' },
+    },
+  };
+
   // The Go's FADE FX button arms these: the deck the crossfader is leaving takes
   // the effect, deeper the further the fader has gone from it.
   // depth keeps each one inside the headroom of the track it is washing: a
@@ -151,6 +181,7 @@
       this.video = new DJ.VideoEngine(this);
       this.video.mount(document.getElementById('pane-video'));
       this.buildPanes();
+      this.stems = new DJ.StemService(this);
       this.midi = new DJ.MIDI(this);
       this.wireMidiLedFeedback();
       this.midi.ensureAccess();
@@ -175,6 +206,11 @@
       this.reportAudioOutputs();
       this.watchAudioOutputs();
       setInterval(() => this.updateAudioState(), 1500);
+      // The Mixtrack Go's lights follow the console (midi.updateLeds), on a timer
+      // of their own so they keep up while the window is hidden.
+      setInterval(() => {
+        if (this.midi) this.midi.updateLeds();
+      }, 80);
       this.startFrameLoop();
       // Held back until the intro has cleared, or nobody reads it.
       setTimeout(() => U.toast('Console ready — press DEMO in the library to load two test tracks', 'ok'), 3200);
@@ -283,6 +319,7 @@
         '<button class="on" data-act="quant">ON</button>' +
         '<span class="grow"></span>' +
         '<button data-act="padmode" title="What the four pads on the controller do — tap MODE on the board to change it, double-tap for hot cues 5-8">PADS</button>' +
+        '<span class="ai-badge" data-ref="aistems"></span>' +
         '<button data-act="acap" data-midi="deck:' + id + ':acapella" title="ACAPELLA — the vocal band of the centre channel; the music around it is cut">ACAP</button>' +
         '<button data-act="inst" data-midi="deck:' + id + ':instrumental" title="INSTRUMENTAL — the vocal is cancelled and the music kept, bottom end included">INST</button>' +
         '<button data-act="eject">EJECT</button>' +
@@ -358,14 +395,15 @@
       const p = 'deck:' + deck.id + ':';
       // An EQ knob reads out what it is doing: the band name at the detent, then
       // the dB it is cutting or boosting, and a hard kill at the bottom.
-      const eqFormat = (name) => (v) => {
+      const eqFormat = (band) => (v) => {
+        const name = this.eqLabel(band);
         const db = DJ.Deck.eqDb(v);
         if (!isFinite(db)) return name + ' −∞';
         const r = Math.round(db);
         return r === 0 ? name : name + (r > 0 ? ' +' : ' ') + r;
       };
       const eqKnob = (band, label, action) =>
-        add(label, { min: 0, max: 1, value: 0.5, default: 0.5, format: eqFormat(label) }, p + action, (v) =>
+        add(label, { min: 0, max: 1, value: 0.5, default: 0.5, format: eqFormat(band) }, p + action, (v) =>
           deck.setEQ(band, v)
         );
       deck.ui.trim = add('TRIM', { min: 0, max: 1, value: 0.85, default: 0.85 }, p + 'trim', (v) => deck.setTrim(v));
@@ -1153,6 +1191,26 @@
               .join(' | ')
         );
       }
+      // Channels 3-4 only reach the headphone jack from the page when Windows lays
+      // the card out as quad (0x33). The Go's driver insists on 0xF (L, R, centre,
+      // sub), and Chrome folds 3-4 into the main pair on that layout - so the cue
+      // would land in the room and never in the headphones. In that case the cue
+      // bus is handed to the launcher's cue bridge, which writes channels 3-4
+      // directly in the card's own format.
+      const goEp = winList.find((e) => Number(e.channels) === 4);
+      const needBridge = !!goEp && Number(goEp.mask) !== 0x33 && maxCh >= 4;
+      if (this.engine.cueBridge) {
+        parts.push('headphones: cue bridge live (' + (this.engine.cueBridgeInfo || '') + ')');
+      } else if (needBridge && !this._bridgeTried) {
+        this._bridgeTried = true;
+        parts.push('headphones: card is laid out 0x' + Number(goEp.mask).toString(16) +
+          ' (Chrome cannot reach 3-4) - starting the cue bridge');
+        this.startCueBridge();
+      }
+      if (this.engine.cueJack && needBridge) {
+        parts.push('WARNING: the in-browser jack pair is on but the layout is 0x' + Number(goEp.mask).toString(16) +
+          ' - channels 3-4 fold into the main pair');
+      }
       if (controller) parts.push('controller interface visible as its own output: ' + controller.label);
       // A two-channel answer means the mix is on some other card, and no routing
       // in here can put the cue in the Go's jack until it moves. Say it once,
@@ -1170,6 +1228,93 @@
         parts.push('Windows hides the names until this page is allowed to see devices');
       }
       U.report(parts.join(' — '));
+    }
+
+    /* ------------------------------------------------------------ EQ modes */
+
+    eqLabel(band) {
+      const m = EQ_MODES[this.eqMode] || EQ_MODES.classic;
+      return m.bands[band] || band.toUpperCase();
+    }
+
+    // Switches both decks' three EQ knobs to another mode, VirtualDJ style. The
+    // knobs keep their positions; only what they cut or boost changes.
+    setEqMode(mode, quiet) {
+      if (!EQ_MODES[mode]) mode = 'classic';
+      this.eqMode = mode;
+      U.store.set('eqMode', mode);
+      ['A', 'B'].forEach((id) => {
+        const deck = this.decks[id];
+        if (!deck) return;
+        deck.setEqMode(mode);
+        ['high', 'mid', 'low'].forEach((band) => {
+          const knob = deck.ui[band];
+          if (!knob) return;
+          knob.set(knob.value, true);
+          knob.el.setAttribute('aria-label', this.eqLabel(band));
+        });
+      });
+      const lbl = document.querySelector('[data-ref="eqmode-label"]');
+      if (lbl) lbl.textContent = ['high', 'mid', 'low'].map((b) => this.eqLabel(b)).join(' · ');
+      if (!quiet) U.toast('EQ mode: ' + EQ_MODES[mode].name, 'ok');
+    }
+
+    openEqModes() {
+      const row = (key) => {
+        const m = EQ_MODES[key];
+        return (
+          '<button class="eqm-row' + (this.eqMode === key ? ' on' : '') + '" data-eqm="' + key + '">' +
+          '<span class="eqm-box"></span><span>' + m.name + ' <i>(' + m.blurb + ')</i></span></button>'
+        );
+      };
+      const cur = EQ_MODES[this.eqMode] || EQ_MODES.classic;
+      const knobs = ['high', 'mid', 'low']
+        .map((b) => '<div class="eqm-knob"><span class="eqm-dial"></span><b>' + cur.bands[b] + '</b></div>')
+        .join('') + '<div class="eqm-knob dim"><span class="eqm-dial"></span><b>FILTER</b></div>';
+      this.openModal(
+        'Equalizer controls',
+        '<div class="eqm">' +
+          '<div class="eqm-text">' +
+          '<p>Pick what the three EQ knobs on each deck do. The knobs keep their positions when you switch — only what they cut or boost changes. ' +
+          'Far left kills the part, the centre detent leaves it alone, far right boosts it. Right-click a knob to kill it, double-click to reset.</p>' +
+          '<h3>Advanced EQ mode</h3>' +
+          row('classic') + row('ezremix') + row('modern') +
+          '<p class="eqm-note">EZRemix and ModernEQ are built from band splits and centre/side, not an AI stem model, so a vocal ' +
+          'mixed wide or a bassline panned centre can bleed between knobs a little.</p>' +
+          '</div>' +
+          '<div class="eqm-preview">' + knobs + '</div>' +
+          '</div>'
+      );
+      document.querySelectorAll('[data-eqm]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          this.setEqMode(btn.dataset.eqm);
+          this.openEqModes();
+        });
+      });
+    }
+
+    // Starts the launcher's cue bridge (see engine.setCueBridge) and says how it went.
+    async startCueBridge() {
+      const eng = this.engine;
+      eng.onCueBridgeLost = () => {
+        U.report('audio: cue bridge connection lost');
+        U.toast('Headphone link to the launcher dropped - reload to bring the headphones back', 'bad');
+      };
+      let ok = false;
+      try {
+        ok = await eng.setCueBridge(true);
+      } catch (err) {
+        eng.cueBridgeInfo = 'FAIL ' + err.message;
+      }
+      U.report('audio: cue bridge ' + (ok ? 'live' : 'failed') + ' - ' + (eng.cueBridgeInfo || ''));
+      U.toast(
+        ok
+          ? 'Headphones live on the Mixtrack Go - press a deck\'s headphone button to cue it'
+          : 'Headphone bridge failed: ' + (eng.cueBridgeInfo || 'unknown') + ' (details in tdj-log.txt)',
+        ok ? 'ok' : 'bad'
+      );
+      if (document.getElementById('modal').classList.contains('show') && this._cansTimer) this.openHeadphones();
+      return ok;
     }
 
     loadSelected(deckId) {
@@ -1327,7 +1472,16 @@
         '</div>';
 
       mixer.innerHTML =
-        '<div class="mixer-top"><div class="strip-row">' + strip('A') + strip('B') + '</div></div>' +
+        '<div class="mixer-top">' +
+        '<button class="eq-mode-btn" data-act="eqmode" title="EQ mode - like VirtualDJ: traditional, EZRemix or ModernEQ">' +
+        '<span data-ref="eqmode-label">HIGH · MID · LOW</span> <span class="caret">▾</span></button>' +
+        '<div class="strip-row">' + strip('A') +
+        '<div class="eq-col" data-deck="A" data-ref="eqcol-A"></div>' +
+        '<div class="eq-col" data-deck="B" data-ref="eqcol-B"></div>' +
+        strip('B') + '</div>' +
+        '<div class="mixfx-row"><span>MIX FX</span><select data-ref="mixfxtype">' +
+        MIX_FX.map((f) => '<option value="' + f.id + '">' + f.label + '</option>').join('') +
+        '</select></div></div>' +
         '<div class="xf-zone">' +
         '<div class="xf-labels"><span>A</span><span class="mid">CROSSFADER</span><span>B</span></div>' +
         '<div class="xf-row"><div style="flex:1" data-ref="xfader"></div></div>' +
@@ -1364,6 +1518,7 @@
 
       this.xfader = new DJ.Fader({
         horizontal: true,
+        split: true,
         min: 0,
         max: 1,
         value: 0.5,
@@ -1381,6 +1536,42 @@
       });
       mixer.querySelector('[data-act="automix"]').addEventListener('click', () => this.autoMix());
       this.knobModeChip = mixer.querySelector('[data-act="knobmode"]');
+      mixer.querySelector('[data-act="eqmode"]').addEventListener('click', () => this.openEqModes());
+      // VirtualDJ's layout: each deck's EQ in the mixer between the channel
+      // faders, top to bottom as the mode names them, with its MIX FX knob below.
+      ['A', 'B'].forEach((id) => {
+        const deck = this.decks[id];
+        const col = mixer.querySelector('[data-ref="eqcol-' + id + '"]');
+        ['high', 'mid', 'low'].forEach((band) => {
+          const k = deck.ui[band];
+          if (!k) return;
+          k.el.querySelector('.knob').style.setProperty('--knob-size', '36px');
+          col.appendChild(k.el);
+        });
+        deck.ui.mixfx = new DJ.Knob({
+          label: 'MIX FX',
+          min: -1,
+          max: 1,
+          value: 0,
+          default: 0,
+          bipolar: true,
+          size: 36,
+          midi: 'deck:' + id + ':mixfx',
+          onChange: (v) => deck.setMixFx(v),
+        });
+        deck.ui.mixfx.el.classList.add('mixfx-knob');
+        col.appendChild(deck.ui.mixfx.el);
+        this.midiTargets['deck:' + id + ':mixfx'] = (v01) => deck.ui.mixfx.set(-1 + v01 * 2);
+      });
+      const mixSel = mixer.querySelector('[data-ref="mixfxtype"]');
+      mixSel.value = U.store.get('mixFxType', 'filter');
+      const applyMix = () => {
+        U.store.set('mixFxType', mixSel.value);
+        ['A', 'B'].forEach((id) => this.decks[id].setMixFxType(mixSel.value));
+      };
+      mixSel.addEventListener('change', applyMix);
+      applyMix();
+      this.setEqMode(U.store.get('eqMode', 'classic'), true);
       this.knobModeChip.addEventListener('click', () => this.toggleFilterLowMode());
       this.fadeFxChip = mixer.querySelector('[data-act="fadefx"]');
       this.fadeFxChip.addEventListener('click', () => this.toggleFadeFx());
@@ -1565,12 +1756,7 @@
         if (!files.length) return;
         const rel = files[0].webkitRelativePath || '';
         const top = rel ? rel.split('/')[0] : 'folder';
-        const media = files.filter((f) => U.isMediaFile(f));
-        if (!media.length) {
-          U.toast('No audio or video in ' + top, 'bad');
-          return;
-        }
-        this.library.addFiles(media, top);
+        this.library.importFileList(files, top);
       });
     }
 
@@ -1596,20 +1782,9 @@
     // Used by FOLDER and by the RESTORE chip, so a remembered folder comes back
     // the same way it went in.
     async importFolderHandle(dir) {
-      this.library.rememberFolder(dir, dir.name);
-      U.toast('Reading ' + dir.name + '…');
-      try {
-        const files = await filesFromDirectory(dir, [], 0);
-        const media = files.filter((f) => U.isMediaFile(f));
-        if (!media.length) {
-          U.toast('No audio or video in ' + dir.name, 'bad');
-          return;
-        }
-        this.library.addFiles(media, dir.name);
-      } catch (err) {
-        console.warn('[folder]', err);
-        U.toast('Could not read that folder: ' + (err && err.message ? err.message : err), 'bad');
-      }
+      // Every folder becomes its own node in the library tree, with its own
+      // access, so adding one never strands the songs of another.
+      await this.library.importFolder(dir);
     }
 
     async loadFileToDeck(deck, file) {
@@ -2126,6 +2301,7 @@
     onDeckLoaded(deck) {
       if (this.video) this.video.attach(deck.id, deck.track);
       if (!deck.track) return;
+      if (this.stems) this.stems.request(deck);
       deck.track.accent = deck.id === 'A' ? '#23d5ee' : '#f45fb0';
       const v = deck.view;
       if (!v) return;
@@ -2161,6 +2337,18 @@
       if (acap) acap.classList.toggle('on', deck.stemMode === 'acapella');
       const inst = view.el.querySelector('[data-act="inst"]');
       if (inst) inst.classList.toggle('on', deck.stemMode === 'instrumental');
+      // AI stems progress beside ACAP / INST.
+      const badge = view.el.querySelector('[data-ref="aistems"]');
+      if (badge && this.stems) {
+        const txt = this.stems.label(deck);
+        badge.textContent = txt;
+        badge.className = 'ai-badge' + (deck.aiBuffer ? ' ready' : deck.aiState && deck.aiState.state === 'failed' ? ' bad' : txt ? ' busy' : '');
+        badge.title = deck.aiBuffer
+          ? 'AI stems ready: ACAPELLA keeps only the vocals, INSTRUMENTAL removes them completely'
+          : deck.aiState && deck.aiState.error
+            ? deck.aiState.error
+            : 'Separating this track with AI in the background - ACAP / INST use the filter version until it is ready';
+      }
     }
 
     /* --------------------------------------------------------------- chrome */
@@ -2259,7 +2447,10 @@
       this.openModal(
         'Headphone output',
         '<p>' +
-          (jack
+          (eng.cueBridge
+            ? 'Cue is on the <b>Mixtrack Go headphone jack</b> through the cue bridge — PFL is in the H socket only, and the main output keeps exactly what the faders and crossfader say. ' +
+              '<button class="chip" id="cans-test">TEST JACKS</button>'
+            : jack
             ? 'Cue is on the <b>controller headphone jack</b> — PFL is in the H socket only, and the main output keeps exactly what the faders and crossfader say.'
             : routed
               ? 'Cue bus on <b>' + esc(eng.cueDeviceLabel || 'a separate output') + '</b> — PFL is heard there only, and the main output is left exactly as the faders and crossfader have it.'
@@ -2284,7 +2475,9 @@
               '<p>If the high tone never arrives, that pair is not wired to anything: <b>USE THE STEREO OUTPUT</b> hands the ' +
               'card back its main pair and turns split cue on, and the list below sends PFL to a second device instead. ' +
               'Nothing is lost but the reload, and nothing about PFL changes the main output either way.</p>'
-            : eng.maxChannels >= 4
+            : eng.cueBridge
+              ? ''
+              : eng.maxChannels >= 4
               ? '<p><b>Controller headphone jack: switched off.</b> Windows is offering all four channels of the card, but the ' +
                 'headphone pair is disconnected. <b>USE THE CARD JACK</b> puts it back: master stays on 1-2 and PFL goes to 3-4, ' +
                 'both in stereo.</p>' +
@@ -2293,7 +2486,7 @@
                 (eng.ctx ? eng.ctx.destination.maxChannelCount : 2) + ' channel(s) right now. Set <b>MAIN OUTPUT</b> below to ' +
                 '<b>Speakers (Numark MixTrack Go Audio)</b> — that is the card whose channels 3-4 are the headphones — and the jack ' +
                 'comes back, in stereo, with the mix still on 1-2.</p>') +
-          (jack || !eng.ctx
+          (jack || eng.cueBridge || !eng.ctx
             ? ''
             : '<div class="midi-actions"><button class="chip" id="cans-test">TEST OUTPUT</button></div>') +
           (outs.length <= 1 && !jack
