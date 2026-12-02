@@ -80,11 +80,15 @@
       // What the device offered before anything was asked of it. Chrome can shrink
       // this reading once the destination has been set to a lower channel count,
       // so it is recorded here and used for every later switch, not re-read.
+      // Four channels are only useful if they are two stereo pairs. A 4.0 layout
+      // (front, centre, sub) folds channels 3-4 into the main pair, so the jack
+      // has to be proved once before it is ever trusted.
       this.maxChannels = 2;
+      this.jackVerified = U.store.get('jackVerified', false) === true;
       try {
         const dest = ctx.destination;
         this.maxChannels = dest.maxChannelCount;
-        if (dest.maxChannelCount >= 4) {
+        if (dest.maxChannelCount >= 4 && this.jackVerified) {
           dest.channelCount = 4;
           dest.channelCountMode = 'explicit';
           this.cueJack = dest.channelCount === 4;
@@ -355,6 +359,17 @@
     // A tone on each route, so every socket can be told apart by ear without
     // loading a track. 440 Hz follows the master, 880 Hz follows the cue, wherever
     // the cue is going: the card's second pair, a chosen output, or split cue.
+    // Windows can hand the browser four channels that are not two stereo pairs:
+    // a 4.0 endpoint with a centre and a sub folds channels 3-4 back into the
+    // main pair, so the H socket sounds exactly like the main output. Nothing in
+    // the browser can read that layout, so the pair stays unused until it is heard.
+    setJackVerified(on) {
+      this.jackVerified = !!on;
+      U.store.set('jackVerified', this.jackVerified);
+      this.setCueJack(this.jackVerified);
+      return this.jackVerified;
+    }
+
     playJackTest() {
       const ctx = this.ctx;
       if (!ctx) return null;

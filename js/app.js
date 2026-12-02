@@ -1414,6 +1414,18 @@
       document.getElementById('btn-diag').addEventListener('click', () => this.openDiagnostics());
       this.syncCueChip();
       this.syncSplitChip();
+      // Split cue is remembered: it is the route that works on any card.
+      if (U.store.get('splitChoice', null) === true) this.setSplitCue(true);
+      // Four channels that are not two stereo pairs leave PFL with no route, and
+      // split cue is the one route every card has. It starts on until the jack is
+      // proved or a second output is chosen by hand.
+      if (this.engine.maxChannels >= 4 && !this.engine.cueJack && !U.store.get('splitChoice', false)) {
+        this.setSplitCue(true);
+        setTimeout(
+          () => U.toast('PFL is on split cue — Windows offers four channels, but the headphone pair is unproven. CANS → CHECK THE JACK.', 'ok'),
+          4000
+        );
+      }
       document.getElementById('btn-midi').addEventListener('click', async () => {
         await this.midi.ensureAccess();
         this.openMidi();
@@ -2186,7 +2198,7 @@
       const esc = (s) =>
         String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
       const routed = !!eng.cueDeviceId;
-      const jack = !!eng.cueJack;
+      const jack = !!eng.cueJack && !!eng.jackVerified;
       const rows = outs
         .filter((d) => d.deviceId && d.deviceId !== 'default' && d.deviceId !== 'communications')
         .map(
@@ -2236,7 +2248,9 @@
             ? 'Cue is on the <b>controller headphone jack</b> — PFL is in the H socket only, and the main output keeps exactly what the faders and crossfader say.'
             : routed
               ? 'Cue bus on <b>' + esc(eng.cueDeviceLabel || 'a separate output') + '</b> — PFL is heard there only, and the main output is left exactly as the faders and crossfader have it.'
-              : 'No cue output is chosen, so PFL has nowhere to play. Pick one below and every deck you cue is heard there, while the main output keeps playing the mix.') +
+              : eng.splitCue
+                ? 'PFL is on <b>split cue</b> — the cue bus in the left ear, the mix in the right, both on the main output. Pick an output below to hear PFL on its own instead.'
+                : 'No cue output is chosen, so PFL has nowhere to play. Pick one below and every deck you cue is heard there, while the main output keeps playing the mix.') +
           '</p>' +
           '<p class="cans-live" id="cans-live">reading the cue bus…</p>' +
           (routed && jack
@@ -2257,17 +2271,33 @@
               '<p>If the high tone never arrives, that pair is not wired to anything: <b>USE THE STEREO OUTPUT</b> hands the ' +
               'card back its main pair and turns split cue on, and the list below sends PFL to a second device instead. ' +
               'Nothing is lost but the reload, and nothing about PFL changes the main output either way.</p>'
-            : '<p><b>Controller headphone jack: not open yet.</b> The card has four channels — 1-2 on M, 3-4 on H — but Windows is offering the ' +
-              'browser only ' + (eng.ctx ? eng.ctx.destination.maxChannelCount : 2) + ' of them, so the H socket stays silent. Open it by giving the device ' +
-              'four channels: Win+R → <b>mmsys.cpl</b> → Playback → the Mixtrack Go → right-click → <b>Configure</b> → Audio channels → ' +
-              '<b>Quadraphonic</b> → Next → Finish, then reload this app. Windows 11 hides that wizard from the normal sound panel, which is why ' +
-              'mmsys.cpl is needed. If Quadraphonic is not offered, the card is stereo-only in shared mode and the headphones need a second output.</p>') +
+            : eng.maxChannels >= 4
+              ? '<p><b>Controller headphone jack: four channels, not proven.</b> Windows is handing the browser all four, but four channels ' +
+                'only feed that socket when the endpoint is two stereo pairs. Configured as 4.0 with a centre and a sub, Windows folds ' +
+                'channels 3-4 back into the main pair — PFL then comes out of the main jack and the H socket stays silent. This app ' +
+                'will not call the jack live until a tone has been heard in it.</p>' +
+                '<div class="midi-actions"><button class="chip" id="cans-checkjack">CHECK THE JACK</button>' +
+                '<button class="chip' + (eng.splitCue ? ' on' : '') + '" id="cans-split">SPLIT CUE</button></div>' +
+                '<p><b>CHECK THE JACK</b> sends 440 Hz to the main pair and 880 Hz to channels 3-4, then asks what you heard. The ' +
+                'permanent fix is in Windows: Win+R → <b>mmsys.cpl</b> → Playback → <b>Speakers (Numark MixTrack Go Audio)</b> → ' +
+                'right-click → <b>Configure</b> → <b>Quadraphonic</b> → <b>Test</b> → Next → Finish → reload. If Quadraphonic is ' +
+                'not offered, the driver only knows that 4.0 layout and no browser can feed the jack — split cue is then the route.</p>' +
+                (this.jackChecking
+                  ? '<p><b>What did you hear?</b> 880 Hz is the high tone, the one the headphone pair should have played.</p>' +
+                    '<div class="midi-actions"><button class="chip" id="cans-jackyes">880 Hz IN THE HEADPHONES</button>' +
+                    '<button class="chip" id="cans-jackno">STILL SILENT</button></div>'
+                  : '')
+              : '<p><b>Controller headphone jack: not open yet.</b> The card has four channels — 1-2 on M, 3-4 on H — but Windows is offering the ' +
+                'browser only ' + (eng.ctx ? eng.ctx.destination.maxChannelCount : 2) + ' of them, so the H socket stays silent. Open it by giving the device ' +
+                'four channels: Win+R → <b>mmsys.cpl</b> → Playback → the Mixtrack Go → right-click → <b>Configure</b> → Audio channels → ' +
+                '<b>Quadraphonic</b> → Next → Finish, then reload this app. Windows 11 hides that wizard from the normal sound panel, which is why ' +
+                'mmsys.cpl is needed. If Quadraphonic is not offered, the card is stereo-only in shared mode and the headphones need a second output.</p>') +
           (jack || !eng.ctx
             ? ''
             : '<div class="midi-actions"><button class="chip" id="cans-test">TEST OUTPUT</button></div>') +
           (outs.length <= 1 && !jack
             ? '<p><b>One output right now:</b> the alternative is a second output for the headphones — a USB headset, or the PC socket. ' +
-              'SPLIT CUE is the last resort: it puts the mix in the right ear and PFL in the left on the main output itself.</p>'
+              'SPLIT CUE does the same in one ear: the mix on the right, PFL on the left, on the main output itself.</p>'
             : '') +
           (jack ? '' : '<div class="midi-actions"><button class="chip" id="cans-reload">RELOAD APP</button></div>') +
           (canPick
@@ -2332,6 +2362,35 @@
       paint();
       clearInterval(this._cansTimer);
       this._cansTimer = setInterval(paint, 250);
+      on('cans-checkjack', () => {
+        this.engine.setCueJack(true);
+        const w = this.engine.playJackTest();
+        this.jackChecking = true;
+        this.openHeadphones();
+        U.toast(
+          w
+            ? '440 Hz on the main pair, 880 Hz on channels 3-4 — listen in the headphones'
+            : 'Audio is not running yet — press play once, then check',
+          w ? 'ok' : 'bad'
+        );
+      });
+      on('cans-split', () => {
+        this.setSplitCue(!this.engine.splitCue);
+        this.openHeadphones();
+      });
+      on('cans-jackyes', () => {
+        this.jackChecking = false;
+        this.engine.setJackVerified(true);
+        this.openHeadphones();
+        U.toast('Headphone pair proved — PFL is on channels 3-4, and this is remembered', 'ok');
+      });
+      on('cans-jackno', () => {
+        this.jackChecking = false;
+        this.engine.setJackVerified(false);
+        this.setSplitCue(true);
+        this.openHeadphones();
+        U.toast('Pair stays off and PFL is on split cue — fix the Windows layout in DIAG, then check again', 'bad');
+      });
       on('cans-nojack', () => {
         this.engine.setCueJack(false);
         this.setSplitCue(true);
@@ -2461,6 +2520,8 @@
         ['Latency', ctx ? ((ctx.baseLatency || 0) * 1000).toFixed(1) + ' ms base, ' + ((ctx.outputLatency || 0) * 1000).toFixed(1) + ' ms output' : '—'],
         ['Channels offered', dest ? dest.maxChannelCount + ' (' + dest.channelCountMode + '), using ' + dest.channelCount : '—'],
         ['Card pairs', pairs],
+        ['Jack pair', eng.jackVerified ? 'proved — channels 3-4 were heard' : eng.cueJack ? 'engaged but unproven' : 'unproven, not used'],
+        ['Windows layout', 'not readable from the browser — mmsys.cpl: the Go must be Quadraphonic (front L/R, rear L/R); a 4.0 centre/LFE layout folds 3-4 into 1-2'],
         ['Cue route', cueRoute],
         ['Cue level', Math.round((eng.cueLevel || 0) * 100) + '%'],
         ['Outputs', outs.length + (outs.length ? ': ' + outs.map((d, i) => named(d, i + 1)).join(' | ') : ': none the browser can name')],
@@ -2480,6 +2541,7 @@
         '<button class="chip" id="diag-test">TEST THE ROUTES</button>' +
         '<button class="chip" id="diag-copy">COPY</button>' +
         '<button class="chip" id="diag-reveal">REVEAL OUTPUTS</button>' +
+        '<button class="chip" id="diag-jackcheck">CHECK THE JACK</button>' +
         '<button class="chip" id="diag-refresh">REFRESH</button>' +
         '<button class="chip" id="diag-reload">RELOAD APP</button></div>';
       this.openModal('Audio diagnostic', body);
@@ -2508,6 +2570,13 @@
         } catch (err) {
           U.toast('Output names stay hidden: ' + (err && err.message ? err.message : err), 'bad');
         }
+      });
+      on('diag-jackcheck', () => {
+        eng.setCueJack(true);
+        this.jackChecking = true;
+        this.openHeadphones();
+        const w = eng.playJackTest();
+        U.toast(w ? '440 Hz main, 880 Hz channels 3-4 — answer in CANS' : 'Audio is not running yet', w ? 'ok' : 'bad');
       });
       on('diag-refresh', () => this.openDiagnostics());
       on('diag-reload', () => location.reload());
@@ -2546,6 +2615,7 @@
     // boost instead of a listen.
     setSplitCue(on) {
       this.engine.setSplitCue(on);
+      U.store.set('splitChoice', !!on);
       this.syncSplitChip();
     }
 
