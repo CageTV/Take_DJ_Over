@@ -125,6 +125,8 @@
       this.outputs = [];
       this.map = U.store.get('midiMap', {}) || {};
       this.preset = U.store.get('midiPreset', '') || '';
+      this.importedLabel = U.store.get('midiImported', '') || '';
+      this.importNote = '';
       this.feedback = !!U.store.get('midiFeedback', false);
       this.learnTarget = null;
       this.dirty = !!U.store.get('midiDirty', false);
@@ -248,8 +250,39 @@
     }
 
     presetLabel() {
+      if (this.preset === 'imported') return (this.importedLabel || 'imported mapping') + ' (Mixxx import)';
       const p = MIDI.PRESETS[this.preset];
       return p ? p.label : 'none';
+    }
+
+    // A Mixxx .midi.xml, turned into this console's bindings. Only direct
+    // controls can cross over: a mapping whose `<key>` is a function keeps its
+    // logic in its own script file, which a browser cannot run, so those are
+    // reported instead of half-guessed. A file that yields nothing leaves the
+    // current map alone.
+    importMixxx(text) {
+      const r = DJ.MixxMap.parse(text);
+      if (r.error) return r;
+      const skipped = Object.keys(r.skipped)
+        .filter((k) => r.skipped[k])
+        .map((k) => r.skipped[k] + ' ' + k)
+        .join(', ');
+      r.summary = r.mapped + ' of ' + r.controls + ' controls' + (skipped ? ' · ignored: ' + skipped : '');
+      if (!r.mapped) {
+        this.importNote = (r.name || 'That mapping') + ': nothing could be bound — ' + (skipped || 'no controls found');
+        return r;
+      }
+      this.map = Object.assign({}, r.bindings);
+      this.preset = 'imported';
+      this.importedLabel = r.name || 'Imported mapping';
+      this.dirty = true;
+      this.hiRes = {};
+      this.importNote = (r.name || 'Mapping') + ' — ' + r.summary;
+      U.store.set('midiMap', this.map);
+      U.store.set('midiPreset', 'imported');
+      U.store.set('midiImported', this.importedLabel);
+      U.store.set('midiDirty', true);
+      return r;
     }
 
     /* ------------------------------------------------------------ messages */

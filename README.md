@@ -28,7 +28,7 @@ The zip carries its own Node runtime and its own ffmpeg, so nothing has to be in
 - Records the mixed output to a video file.
 
 **Other**
-- MIDI controllers over Web MIDI, with click-to-learn mapping and LED feedback.
+- MIDI controllers over Web MIDI, with click-to-learn mapping and LED feedback. A Numark Mixtrack Go maps itself on plug-in; any other controller can load a **Mixxx .midi.xml** from the MIDI panel (`IMPORT MIXXX MAP…`) and every direct control in it is translated on the spot - the same numbers the Go's own Mixxx mapping uses. Controls whose logic lives in the mapping's JavaScript can't cross into a browser, so the count of those is reported instead of guessed at.
 - Records the master output to a 16-bit WAV.
 - Every page error is written to `tdj-log.txt` next to the app, so a problem can be read back without a developer console.
 

@@ -2614,6 +2614,7 @@
           'on your device. Bindings are saved in this browser and remember the MIDI channel, so the two decks of one ' +
           'controller stay separate. A Numark Mixtrack Go is mapped automatically the moment it is plugged in.</p>' +
           '<p>Current map: <b>' + midi.presetLabel() + '</b></p>' +
+          (midi.importNote ? '<p class="midi-status ready">' + midi.importNote + '</p>' : '') +
           '<div class="midi-actions">' +
           '<button class="chip' + (this.midiLearnMode ? ' on' : '') + '" id="midi-learn">' +
           (this.midiLearnMode ? 'LEARN ON' : 'LEARN OFF') + '</button>' +
@@ -2623,6 +2624,7 @@
           '<button class="chip" id="midi-defaults">GENERIC 8-PAD</button>' +
           '<button class="chip' + (midi.traceOn ? ' on' : '') + '" id="midi-trace">TRACE ' +
           (midi.traceOn ? 'ON' : 'OFF') + '</button>' +
+          '<button class="chip" id="midi-import">IMPORT MIXXX MAP…</button>' +
           '<button class="chip" id="midi-clear">CLEAR</button>' +
           '</div>' +
           '<p id="learn-status">' +
@@ -2671,6 +2673,35 @@
         midi.clearAll();
         U.toast('MIDI bindings cleared');
         this.openMidi();
+      });
+      on('midi-import', () => {
+        const input = document.createElement('input');
+        input.type = 'file';
+        input.accept = '.xml,application/xml,text/xml';
+        input.addEventListener('change', async () => {
+          const file = input.files && input.files[0];
+          if (!file) return;
+          let text = '';
+          try {
+            text = await file.text();
+          } catch (err) {
+            U.toast('Could not read that file', 'bad');
+            return;
+          }
+          const r = midi.importMixxx(text);
+          if (r.error) {
+            U.toast('Not a Mixxx mapping: ' + r.error, 'bad');
+            return;
+          }
+          U.toast(
+            r.mapped
+              ? r.mapped + ' controls from ' + (r.name || file.name) + ' — saved and live'
+              : (r.name || file.name) + ': no direct controls to import',
+            r.mapped ? 'ok' : 'bad'
+          );
+          this.openMidi();
+        });
+        input.click();
       });
       U.$$('[data-unbind]', document.getElementById('modal-body')).forEach((btn) => {
         btn.addEventListener('click', () => {
