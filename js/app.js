@@ -1359,7 +1359,11 @@
           return;
         }
         if (this.engine.cueJack) {
-          U.toast('The controller headphone jack is carrying PFL already — split cue is not needed', 'ok');
+          // The way out of a second pair that Windows offers but never wires:
+          // hand the card back its stereo output and monitor in one ear.
+          this.engine.setCueJack(false);
+          this.setSplitCue(true);
+          U.toast('Second pair off — split cue on: PFL in the left ear, the mix in the right', 'ok');
           return;
         }
         this.setSplitCue(!this.engine.splitCue);
@@ -1374,6 +1378,7 @@
         }
       });
       document.getElementById('btn-cans').addEventListener('click', () => this.openHeadphones());
+      document.getElementById('btn-diag').addEventListener('click', () => this.openDiagnostics());
       this.syncCueChip();
       this.syncSplitChip();
       document.getElementById('btn-midi').addEventListener('click', async () => {
@@ -2160,6 +2165,33 @@
       // device once, so a browser without its own picker needs a reveal step
       // before it can offer anything to choose.
       const needReveal = !canPick && !outs.some((d) => d.deviceId);
+      const TAP_LABEL = { clean: 'clean', pre: 'pre-fader', post: 'post-fader' };
+      const deckRows = ['A', 'B']
+        .map((id) => {
+          const dk = this.decks[id];
+          const devOpts =
+            '<option value="">off</option>' +
+            outs
+              .filter((o) => o.deviceId)
+              .map(
+                (o) =>
+                  '<option value="' + esc(o.deviceId) + '"' + (dk.outDeviceId === o.deviceId ? ' selected' : '') + '>' +
+                  esc(o.label || 'Output ' + String(o.deviceId).slice(0, 6)) + '</option>'
+              )
+              .join('');
+          const tapOpts = ['clean', 'pre', 'post']
+            .map(
+              (t) =>
+                '<option value="' + t + '"' + ((dk.outTap || 'pre') === t ? ' selected' : '') + '>' + TAP_LABEL[t] + '</option>'
+            )
+            .join('');
+          return (
+            '<div class="midi-actions"><b>DECK ' + id + '</b> ' +
+            '<select id="deckout-' + id + '">' + devOpts + '</select> ' +
+            '<select id="decktap-' + id + '">' + tapOpts + '</select></div>'
+          );
+        })
+        .join('');
       this.openModal(
         'Headphone output',
         '<p>' +
@@ -2177,7 +2209,11 @@
               ' — the same split Mixxx, Open Jockey and Serato use. The CUE LEVEL knob on the board sets how loud the headphones are, ' +
               'and nothing about PFL touches the main jack.</p>' +
               '<div class="midi-actions"><button class="chip" id="cans-test">TEST JACKS</button>' +
-              '<button class="chip' + (eng.cueJackSwap ? ' on' : '') + '" id="cans-swap">SWAP PAIRS</button></div>'
+              '<button class="chip' + (eng.cueJackSwap ? ' on' : '') + '" id="cans-swap">SWAP PAIRS</button>' +
+              '<button class="chip" id="cans-nojack">USE THE STEREO OUTPUT</button></div>' +
+              '<p>If the high tone never arrives, that pair is not wired to anything: <b>USE THE STEREO OUTPUT</b> hands the ' +
+              'card back its main pair and turns split cue on, and the list below sends PFL to a second device instead. ' +
+              'Nothing is lost but the reload, and nothing about PFL changes the main output either way.</p>'
             : '<p><b>Controller headphone jack: not open yet.</b> The card has four channels — 1-2 on M, 3-4 on H — but Windows is offering the ' +
               'browser only ' + (eng.ctx ? eng.ctx.destination.maxChannelCount : 2) + ' of them, so the H socket stays silent. Open it by giving the device ' +
               'four channels: Win+R → <b>mmsys.cpl</b> → Playback → the Mixtrack Go → right-click → <b>Configure</b> → Audio channels → ' +
@@ -2196,6 +2232,11 @@
             : needReveal
               ? '<div class="midi-actions"><button class="chip" id="cans-reveal">SHOW OUTPUTS…</button></div>'
               : '') +
+          '<h3>Deck outputs</h3>' +
+          '<p>A deck can go to its own output — another sound card, a USB headset, or a virtual cable into a DAW. ' +
+          'Clean is after tempo and key lock but before EQ, filter and FX; pre-fader is what PFL hears; post-fader is what the ' +
+          'deck adds to the master.</p>' +
+          deckRows +
           '<h3>Outputs</h3><div class="midi-actions">' +
           (rows || '<p>No separate outputs are listed. Plug the controller in, then use PICK OUTPUT…</p>') +
           '</div>' +
@@ -2225,13 +2266,33 @@
         this.openHeadphones();
       });
       on('cans-off', () => this.routeCueDevice('', ''));
+      on('cans-nojack', () => {
+        this.engine.setCueJack(false);
+        this.setSplitCue(true);
+        this.openHeadphones();
+        U.toast('Second pair off — everything is back on the main jack, split cue on', 'ok');
+      });
+      ['A', 'B'].forEach((id) => {
+        const sel = document.getElementById('deckout-' + id);
+        if (sel) {
+          sel.addEventListener('change', () => {
+            const opt = sel.options[sel.selectedIndex];
+            this.routeDeckOut(id, sel.value, opt ? opt.textContent : '');
+          });
+        }
+        const tap = document.getElementById('decktap-' + id);
+        if (tap) tap.addEventListener('change', () => this.setDeckTap(id, tap.value));
+      });
       on('cans-reload', () => location.reload());
       on('cans-test', () => {
-        const both = this.engine.playJackTest();
+        const w = this.engine.playJackTest();
+        if (!w) {
+          U.toast('Audio is not running yet — press play once, then test', 'bad');
+          return;
+        }
         U.toast(
-          both
-            ? '440 Hz on the master pair, 880 Hz on the headphone pair — follow the low tone to M and the high one to H'
-            : '440 Hz on the only pair this device gives the browser — the card has no second pair, so the headphone jack cannot be fed',
+          '440 Hz on ' + w.main + ' (main)' +
+            (w.cue ? ', 880 Hz on ' + w.cue + ' (PFL)' : ', and no cue route is set, so there is no high tone'),
           'ok'
         );
       });
@@ -2243,6 +2304,147 @@
       U.$$('[data-cans]', document.getElementById('modal-body')).forEach((btn) => {
         btn.addEventListener('click', () => this.routeCueDevice(btn.dataset.cans, btn.textContent));
       });
+    }
+
+    // A deck on its own output: its stereo pair, on any output the browser can
+    // address. Built the way openDJ does it — the route is a device plus a
+    // channel pair, and the tap decides what travels down it.
+    async routeDeckOut(deckId, deviceId, label) {
+      const dk = this.decks[deckId];
+      if (!dk) return;
+      if (!deviceId) {
+        if (dk.outEl) {
+          try {
+            dk.outEl.pause();
+            dk.outEl.srcObject = null;
+          } catch (err) {}
+          dk.outEl = null;
+        }
+        dk.setOutDevice('', '');
+        U.toast('Deck ' + deckId + ' output off', 'ok');
+        return;
+      }
+      if (!dk.outEl) {
+        const el = document.createElement('audio');
+        el.autoplay = true;
+        el.setAttribute('playsinline', '');
+        el.style.display = 'none';
+        document.body.appendChild(el);
+        dk.outEl = el;
+      }
+      if (typeof dk.outEl.setSinkId !== 'function') {
+        U.toast('This browser cannot send a deck to a chosen output', 'bad');
+        return;
+      }
+      dk.outEl.srcObject = dk.outStream.stream;
+      try {
+        await dk.outEl.setSinkId(deviceId);
+        await dk.outEl.play();
+      } catch (err) {
+        U.toast('Deck output: ' + (err && err.message ? err.message : err), 'bad');
+        return;
+      }
+      dk.setOutDevice(deviceId, label || '');
+      dk.setOutTap(dk.outTap || 'pre');
+      U.toast('Deck ' + deckId + ' → ' + (label || 'chosen output') + ' (' + (dk.outTap || 'pre') + '-fader)', 'ok');
+    }
+
+    setDeckTap(deckId, tap) {
+      const dk = this.decks[deckId];
+      if (!dk) return;
+      if (!dk.outDeviceId) {
+        dk.outTap = tap;
+        return;
+      }
+      dk.setOutTap(tap);
+      U.toast('Deck ' + deckId + ' output now ' + tap + '-fader', 'ok');
+    }
+
+    // One screen of what this PC actually reports: the numbers the routes are
+    // built from, and every device the browser is willing to name.
+    async openDiagnostics() {
+      const eng = this.engine;
+      const ctx = eng.ctx;
+      const dest = ctx ? ctx.destination : null;
+      let outs = [];
+      let ins = [];
+      try {
+        const all = await navigator.mediaDevices.enumerateDevices();
+        outs = all.filter((d) => d.kind === 'audiooutput');
+        ins = all.filter((d) => d.kind === 'audioinput');
+      } catch (err) {}
+      const esc = (s) =>
+        String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+      const midiNames = ((this.midi && this.midi.inputs) || []).map((i) => i.name || 'unnamed input');
+      const named = (d, i) => d.label || 'name hidden (' + i + ')';
+      const pairs = eng.cueJack
+        ? 'two — main ' + (eng.cueJackSwap ? '3-4' : '1-2') + ', PFL ' + (eng.cueJackSwap ? '1-2' : '3-4')
+        : 'one — stereo only';
+      const cueRoute = eng.cueDeviceId
+        ? 'second output: ' + (eng.cueDeviceLabel || String(eng.cueDeviceId).slice(0, 8))
+        : eng.cueJack
+          ? 'the card headphone pair'
+          : eng.splitCue
+            ? 'split cue, left ear '
+            : 'not set — PFL has nowhere to play';
+      const lines = [
+        ['Browser', (navigator.userAgent.match(/(Chrome|Edge|Firefox)\/[\d.]+/) || ['not recognised'])[0]],
+        ['Secure context', window.isSecureContext ? 'yes' : 'no — MIDI and output routing need 127.0.0.1 or https'],
+        ['Audio engine', ctx ? ctx.state : 'not started'],
+        ['Sample rate', ctx ? ctx.sampleRate + ' Hz' : '—'],
+        ['Latency', ctx ? ((ctx.baseLatency || 0) * 1000).toFixed(1) + ' ms base, ' + ((ctx.outputLatency || 0) * 1000).toFixed(1) + ' ms output' : '—'],
+        ['Channels offered', dest ? dest.maxChannelCount + ' (' + dest.channelCountMode + '), using ' + dest.channelCount : '—'],
+        ['Card pairs', pairs],
+        ['Cue route', cueRoute],
+        ['Cue level', Math.round((eng.cueLevel || 0) * 100) + '%'],
+        ['Outputs', outs.length + (outs.length ? ': ' + outs.map((d, i) => named(d, i + 1)).join(' | ') : ': none the browser can name')],
+        ['Inputs', ins.length + (ins.length ? ': ' + ins.map((d, i) => named(d, i + 1)).join(', ') : '')],
+        ['MIDI inputs', midiNames.length ? midiNames.join(', ') : 'none'],
+        ['Deck A output', (this.decks.A.outDeviceLabel || 'off') + ' (' + (this.decks.A.outTap || 'pre') + '-fader)'],
+        ['Deck B output', (this.decks.B.outDeviceLabel || 'off') + ' (' + (this.decks.B.outTap || 'pre') + '-fader)'],
+      ];
+      const body =
+        '<div class="diag">' +
+        lines.map((r) => '<div class="diag-row"><span>' + esc(r[0]) + '</span><b>' + esc(r[1]) + '</b></div>').join('') +
+        '</div>' +
+        '<p>Channels are what Windows hands the browser, not what the card has: the Go is a four-channel card, and ' +
+        'Quadraphonic in mmsys.cpl is what makes Windows offer all four. Output and input names stay hidden until this ' +
+        'origin is allowed one device once — REVEAL does that, and the names then persist for the session.</p>' +
+        '<div class="midi-actions">' +
+        '<button class="chip" id="diag-test">TEST THE ROUTES</button>' +
+        '<button class="chip" id="diag-copy">COPY</button>' +
+        '<button class="chip" id="diag-reveal">REVEAL OUTPUTS</button>' +
+        '<button class="chip" id="diag-refresh">REFRESH</button>' +
+        '<button class="chip" id="diag-reload">RELOAD APP</button></div>';
+      this.openModal('Audio diagnostic', body);
+      const on = (id, fn) => {
+        const b = document.getElementById(id);
+        if (b) b.addEventListener('click', fn);
+      };
+      on('diag-test', () => {
+        const w = eng.playJackTest();
+        U.toast(w ? '440 Hz on ' + w.main + (w.cue ? ', 880 Hz on ' + w.cue : ', no cue route') : 'Audio is not running yet', 'ok');
+      });
+      on('diag-copy', async () => {
+        const text = lines.map((r) => r[0] + ': ' + r[1]).join('\n');
+        try {
+          await navigator.clipboard.writeText(text);
+          U.toast('Copied — paste it wherever it is needed', 'ok');
+        } catch (err) {
+          U.toast('Could not reach the clipboard', 'bad');
+        }
+      });
+      on('diag-reveal', async () => {
+        try {
+          const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+          stream.getTracks().forEach((t) => t.stop());
+          this.openDiagnostics();
+        } catch (err) {
+          U.toast('Output names stay hidden: ' + (err && err.message ? err.message : err), 'bad');
+        }
+      });
+      on('diag-refresh', () => this.openDiagnostics());
+      on('diag-reload', () => location.reload());
     }
 
     async routeCueDevice(id, label) {

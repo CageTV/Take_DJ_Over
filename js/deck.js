@@ -263,6 +263,18 @@
       // cueing the next track before you bring it in.
       this.fx.output.connect(this.cueSend);
       this.cueSend.connect(this.engine.cueBus);
+
+      // A deck can also leave on its own stereo pair, on any output the browser
+      // can address. The tap decides what that pair carries, following openDJ's
+      // deck routes: clean is after tempo and key lock but before EQ, filter and
+      // FX; pre-fader is what PFL hears; post-fader is what the deck adds to the
+      // master. Nothing here is connected until a tap is chosen.
+      this.outStream = ctx.createMediaStreamDestination();
+      this.outTap = 'pre';
+      this.outTapNode = null;
+      this.outDeviceId = '';
+      this.outDeviceLabel = '';
+      this.outEl = null;
       this.chGain.connect(this.meterSplit);
       this.meterSplit.connect(this.meterL, 0);
       this.meterSplit.connect(this.meterR, 1);
@@ -838,6 +850,28 @@
       if (this.fadeFxAmount === amt) return;
       this.fadeFxAmount = amt;
       this.fadeFx.setAmount(amt);
+    }
+
+    // Which point in the deck's chain feeds its own output.
+    setOutTap(which) {
+      const nodes = { clean: this.trim, pre: this.fx.output, post: this.fadeFx.output };
+      const node = nodes[which];
+      if (!node) return false;
+      if (this.outTapNode) {
+        try {
+          this.outTapNode.disconnect(this.outStream);
+        } catch (err) {}
+      }
+      this.outTapNode = node;
+      this.outTap = which;
+      node.connect(this.outStream);
+      return true;
+    }
+
+    setOutDevice(id, label) {
+      this.outDeviceId = id || '';
+      this.outDeviceLabel = label || '';
+      return true;
     }
 
     setCue(on) {
