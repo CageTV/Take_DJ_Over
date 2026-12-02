@@ -2172,14 +2172,20 @@
           '<p>That is what lets you hold a deck in the headphones while the crossfader sits at the other side, set its cue, ' +
           'time it, then fade it in. PFL is tapped before the channel fader and before the crossfader, so a faded-out deck still comes through.</p>' +
           (jack
-            ? '<p><b>Controller headphone jack: live.</b> Windows is giving the browser all four channels of the card, so the app sends the ' +
-              'master to 1-2 (M) and PFL to 3-4 (H) — the same split Mixxx, Open Jockey and Serato use. The CUE LEVEL knob on the board sets how loud ' +
-              'the headphones are, and nothing about PFL touches the main jack.</p>'
+            ? '<p><b>Controller headphone jack: live.</b> Windows is giving the browser all four channels of the card, so master goes to ' +
+              (eng.cueJackSwap ? '3-4 and PFL to 1-2 (pairs swapped)' : '1-2 (M) and PFL to 3-4 (H)') +
+              ' — the same split Mixxx, Open Jockey and Serato use. The CUE LEVEL knob on the board sets how loud the headphones are, ' +
+              'and nothing about PFL touches the main jack.</p>' +
+              '<div class="midi-actions"><button class="chip" id="cans-test">TEST JACKS</button>' +
+              '<button class="chip' + (eng.cueJackSwap ? ' on' : '') + '" id="cans-swap">SWAP PAIRS</button></div>'
             : '<p><b>Controller headphone jack: not open yet.</b> The card has four channels — 1-2 on M, 3-4 on H — but Windows is offering the ' +
               'browser only ' + (eng.ctx ? eng.ctx.destination.maxChannelCount : 2) + ' of them, so the H socket stays silent. Open it by giving the device ' +
               'four channels: Win+R → <b>mmsys.cpl</b> → Playback → the Mixtrack Go → right-click → <b>Configure</b> → Audio channels → ' +
               '<b>Quadraphonic</b> → Next → Finish, then reload this app. Windows 11 hides that wizard from the normal sound panel, which is why ' +
               'mmsys.cpl is needed. If Quadraphonic is not offered, the card is stereo-only in shared mode and the headphones need a second output.</p>') +
+          (jack || !eng.ctx
+            ? ''
+            : '<div class="midi-actions"><button class="chip" id="cans-test">TEST OUTPUT</button></div>') +
           (outs.length <= 1 && !jack
             ? '<p><b>One output right now:</b> the alternative is a second output for the headphones — a USB headset, or the PC socket. ' +
               'SPLIT CUE is the last resort: it puts the mix in the right ear and PFL in the left on the main output itself.</p>'
@@ -2220,6 +2226,20 @@
       });
       on('cans-off', () => this.routeCueDevice('', ''));
       on('cans-reload', () => location.reload());
+      on('cans-test', () => {
+        const both = this.engine.playJackTest();
+        U.toast(
+          both
+            ? '440 Hz on the master pair, 880 Hz on the headphone pair — follow the low tone to M and the high one to H'
+            : '440 Hz on the only pair this device gives the browser — the card has no second pair, so the headphone jack cannot be fed',
+          'ok'
+        );
+      });
+      on('cans-swap', () => {
+        const on = this.engine.setJackSwap(!this.engine.cueJackSwap);
+        this.openHeadphones();
+        U.toast(on ? 'Pairs swapped — master on 3-4, PFL on 1-2' : 'Pairs back — master on 1-2, PFL on 3-4', 'ok');
+      });
       U.$$('[data-cans]', document.getElementById('modal-body')).forEach((btn) => {
         btn.addEventListener('click', () => this.routeCueDevice(btn.dataset.cans, btn.textContent));
       });

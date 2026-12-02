@@ -68,6 +68,7 @@
       // on the card's own headphone pair with no second output at all.
       this.cueJack = false;
       this.cueMerge = null;
+      this.cueJackSwap = false;
       try {
         const dest = ctx.destination;
         if (dest.maxChannelCount >= 4) {
@@ -94,23 +95,19 @@
       this.cueGain.connect(this.cueStream);
       if (this.cueMerge) {
         // Cue takes the second pair, through its own gain so a separately
-        // chosen output can silence the card pair instead of doubling it.
-        this.cueSplit = ctx.createChannelSplitter(2);
+        // chosen output can silence the card pair instead of doubling it, and
+        // then through a splitter so each side lands on its own channel.
         this.cueJackGain = ctx.createGain();
         this.cueJackGain.gain.value = 1;
-        this.cuePan.connect(this.cueSplit);
-        this.cueSplit.connect(this.cueJackGain, 0, 0);
-        this.cueSplit.connect(this.cueJackGain, 1, 1);
-        this.cueJackGain.connect(this.cueMerge, 0, 2);
-        this.cueJackGain.connect(this.cueMerge, 1, 3);
+        this.cueSplit = ctx.createChannelSplitter(2);
+        this.cuePan.connect(this.cueJackGain);
+        this.cueJackGain.connect(this.cueSplit);
       }
 
       this.limiter.connect(this.masterAnalyser);
       this.masterAnalyser.connect(this.masterSplit);
       if (this.cueMerge) {
-        // Master keeps the first pair of the card, the cue has the second.
-        this.masterSplit.connect(this.cueMerge, 0, 0);
-        this.masterSplit.connect(this.cueMerge, 1, 1);
+        this._wireJack();
       } else {
         this.masterAnalyser.connect(ctx.destination);
       }
@@ -239,6 +236,64 @@
       this.cueDeviceLabel = label || '';
       this._routeCue(true);
       return true;
+    }
+
+    /* --------------------------------------------------------- jack pair */
+
+    // Master takes the card's first pair and the cue the second (1-2 = M,
+    // 3-4 = H). Swapped flips them, for a card that is wired the other way.
+    _wireJack() {
+      const m = this.cueMerge;
+      if (!m) return;
+      try {
+        this.masterSplit.disconnect(m);
+      } catch (err) {}
+      try {
+        this.cueSplit.disconnect(m);
+      } catch (err) {}
+      const swap = !!this.cueJackSwap;
+      this.masterSplit.connect(m, 0, swap ? 2 : 0);
+      this.masterSplit.connect(m, 1, swap ? 3 : 1);
+      this.cueSplit.connect(m, 0, swap ? 0 : 2);
+      this.cueSplit.connect(m, 1, swap ? 1 : 3);
+    }
+
+    setJackSwap(on) {
+      this.cueJackSwap = !!on;
+      this._wireJack();
+      return this.cueJackSwap;
+    }
+
+    // A tone on each pair, so the two sockets can be told apart by ear without
+    // loading a track: 440 Hz on the master pair, 880 Hz on the cue pair.
+    playJackTest() {
+      const ctx = this.ctx;
+      if (!ctx) return false;
+      const t = ctx.currentTime;
+      const swap = !!this.cueJackSwap;
+      const tone = (freq, ins) => {
+        const osc = ctx.createOscillator();
+        osc.type = 'sine';
+        osc.frequency.value = freq;
+        const g = ctx.createGain();
+        g.gain.setValueAtTime(0.0001, t);
+        g.gain.exponentialRampToValueAtTime(0.08, t + 0.03);
+        g.gain.setValueAtTime(0.08, t + 0.9);
+        g.gain.exponentialRampToValueAtTime(0.0001, t + 1.1);
+        osc.connect(g);
+        if (this.cueMerge) ins.forEach((i) => g.connect(this.cueMerge, 0, i));
+        else g.connect(ctx.destination);
+        osc.start(t);
+        osc.stop(t + 1.15);
+        osc.onended = () => {
+          try {
+            g.disconnect();
+          } catch (err) {}
+        };
+      };
+      tone(440, swap ? [2, 3] : [0, 1]);
+      if (this.cueMerge) tone(880, swap ? [0, 1] : [2, 3]);
+      return !!this.cueMerge;
     }
 
     _routeCue(toDevice) {
