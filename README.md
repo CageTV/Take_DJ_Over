@@ -13,7 +13,7 @@ The zip carries its own Node runtime and its own ffmpeg, so nothing has to be in
 ## What it does
 
 **Decks**
-- Two decks with jog-wheel scratching, pitch fader, master tempo (keylock), 8 hot cues, loops (in/out, half, double), the Go's Loops GO pads in three banks (SMALL 1/8–1, NORMAL 1–8, LARGE 8–64 beats), quantise, SYNC, and an 8-beat AUTO MIX.
+- Two decks with jog-wheel scratching, pitch fader, master tempo (keylock), 8 hot cues, loops (in/out, half, double), the Go's Loops GO pads in three banks (SMALL 1/8–1, NORMAL 1–8, LARGE 8–64 beats), its PadFX GO page (BEATGRID, ECHO 1/2, PHASER 16 and FLANGER 8, with LOOP ROLL 1/2, ECHO OUT, BRAKESTART and SCALEDOWN under SHIFT; tap to latch, hold to apply while held), quantise, SYNC, and an 8-beat AUTO MIX.
 - Split cue (mix to one ear, cue bus to the other), which switches on by itself when the machine reports one output, per-channel trim, 3-band EQ, filter, a crossfader Fade FX (echo, reverb, flanger, crush) that works the deck the fader is leaving, and effects.
 - Waveform overview and a zoomed beat view, tap tempo, and beat-grid nudging.
 

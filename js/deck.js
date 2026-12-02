@@ -29,6 +29,9 @@
       this.firstBeat = 0;
       this.playing = false;
       this.rate = 1;
+      // PadFX brake and scale bend the speed on top of the fader, never moving it.
+      this.fxRate = 1;
+      this._roll = null;
       this.pitchPct = 0;
       this.pitchRange = 8;
       this.keylock = false;
@@ -242,6 +245,10 @@
       this.loop = { active: false, start: 0, end: 0, beats: 0 };
       this._loopIn = null;
       this.rate = 1;
+      this.fxRate = 1;
+      clearInterval(this._fxRamp);
+      this._fxRamp = null;
+      this._roll = null;
       this.pitchPct = 0;
       this.segPos = 0;
       this.segTime = this.engine.ctx.currentTime;
@@ -263,6 +270,10 @@
       this.hotcues = new Array(8).fill(null);
       this.loop = { active: false, start: 0, end: 0, beats: 0 };
       this._loopIn = null;
+      this._roll = null;
+      this.fxRate = 1;
+      clearInterval(this._fxRamp);
+      this._fxRamp = null;
       this.app.onDeckState(this);
     }
 
@@ -393,7 +404,7 @@
       this.srcGainNode = g;
       this.segPos = offset;
       this.segTime = start;
-      this.segRate = this.rate;
+      this.segRate = (this.rate || 1) * (this.fxRate || 1);
     }
 
     _retireSource(fade) {
@@ -431,7 +442,7 @@
       this.pitchPct = (rate - 1) * 100;
       if (!this.buffer) return;
       const pos = this.position;
-      this.segRate = rate;
+      this.segRate = rate * (this.fxRate || 1);
       this.segPos = pos;
       this.segTime = this.engine.ctx.currentTime;
       if (this.src) {
@@ -627,6 +638,81 @@
       }
       this.seek(pos >= start && pos < end ? end : pos);
       this.app.onDeckState(this);
+    }
+
+    /* ----------------------------------------------------------- loop roll */
+
+    // PadFX GO's Loop Roll: a loop that exists only while the pad does. On
+    // release the deck jumps to where the track would have reached had the roll
+    // never started, which is what keeps a mix on its grid.
+    startLoopRoll(beats) {
+      if (!this.buffer || !this.bpm || this._roll) return;
+      const len = beats * this.beatLen;
+      let start = this.quantize ? this.nearestBeat(this.position) : this.position;
+      if (start + len > this.duration) start = Math.max(0, this.duration - len);
+      this._roll = {
+        loop: { active: this.loop.active, start: this.loop.start, end: this.loop.end, beats: this.loop.beats },
+        at: this.engine.ctx.currentTime,
+        from: start,
+        rate: this.segRate || 1,
+      };
+      this.loop = { active: true, start, end: Math.min(this.duration, start + len), beats };
+      this._applyLoop();
+      if (this.playing) this.seek(start);
+      else this.segPos = start;
+      this.app.onDeckState(this);
+    }
+
+    endLoopRoll() {
+      const roll = this._roll;
+      if (!roll) return;
+      this._roll = null;
+      const elapsed = Math.max(0, this.engine.ctx.currentTime - roll.at);
+      const resume = U.clamp(roll.from + elapsed * (roll.rate || 1), 0, Math.max(0, this.duration - 0.005));
+      this.loop = roll.loop;
+      this._applyLoop();
+      this.seek(resume);
+      this._saveState();
+    }
+
+    /* ------------------------------------------------- padfx brake & scale */
+
+    // BrakeStart and ScaleDown ride on top of the pitch fader instead of moving
+    // it: they scale the deck's own rate, so whichever way the fader was left,
+    // the deck comes back to that tempo when the pad lets go.
+    setFxRate(mult) {
+      if (!this.buffer) return;
+      const pos = this.position;
+      this.fxRate = U.clamp(mult, 0.0625, 4);
+      this.segRate = (this.rate || 1) * this.fxRate;
+      this.segPos = pos;
+      this.segTime = this.engine.ctx.currentTime;
+      if (this.src) {
+        try {
+          this.src.playbackRate.setTargetAtTime(this.segRate, this.engine.ctx.currentTime, 0.02);
+        } catch (err) {}
+      }
+    }
+
+    rampFxRate(to, seconds, done) {
+      clearInterval(this._fxRamp);
+      const from = this.fxRate == null ? 1 : this.fxRate;
+      const ms = Math.max(0, (seconds || 0) * 1000);
+      const t0 = performance.now();
+      if (!ms) {
+        this.setFxRate(to);
+        if (done) done();
+        return;
+      }
+      this._fxRamp = setInterval(() => {
+        const k = Math.min(1, (performance.now() - t0) / ms);
+        this.setFxRate(from + (to - from) * k);
+        if (k >= 1) {
+          clearInterval(this._fxRamp);
+          this._fxRamp = null;
+          if (done) done();
+        }
+      }, 16);
     }
 
     halveLoop() {

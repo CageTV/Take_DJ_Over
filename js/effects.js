@@ -4,7 +4,11 @@
   const DJ = window.DJ;
   const U = DJ.util;
 
-  const TYPES = ['NONE', 'DELAY', 'REVERB', 'FLANGER', 'PHASER', 'CRUSH', 'STUTTER'];
+  // BEATGRID is the Go's PadFX pad 1: the deck gated on the beat grid.
+  const TYPES = ['NONE', 'DELAY', 'BEATGRID', 'REVERB', 'FLANGER', 'PHASER', 'CRUSH', 'STUTTER'];
+  // The number in Flanger 8 and Phaser 16 is how many beats one sweep takes, so
+  // both ride the tempo instead of drifting on a fixed Hz.
+  const LFO_BEATS = { FLANGER: 8, PHASER: 16 };
 
   class FXUnit {
     constructor(ctx) {
@@ -91,6 +95,25 @@
           this.delayFb = fb;
           break;
         }
+        case 'BEATGRID': {
+          // BeatGrid pattern 1: the deck chopped on the 8th-note grid, half a
+          // beat open and half closed. A square LFO into the gain keeps the
+          // chop on the beat where a timer would smear it.
+          const gate = make(ctx.createGain());
+          gate.gain.value = 0.55;
+          const depth = make(ctx.createGain());
+          depth.gain.value = 0.45;
+          const lfo = make(ctx.createOscillator());
+          lfo.type = 'square';
+          lfo.frequency.value = this.lfoHz(0.5);
+          lfo.connect(depth);
+          depth.connect(gate.gain);
+          lfo.start();
+          this.wetIn.connect(gate);
+          build = gate;
+          this.bgLfo = lfo;
+          break;
+        }
         case 'REVERB': {
           const conv = make(ctx.createConvolver());
           conv.buffer = this.makeImpulse(2.6, 2.4);
@@ -109,7 +132,7 @@
           fb.gain.value = 0.55;
           const lfo = make(ctx.createOscillator());
           lfo.type = 'sine';
-          lfo.frequency.value = 0.25;
+          lfo.frequency.value = this.lfoHz(LFO_BEATS.FLANGER);
           const depth = make(ctx.createGain());
           depth.gain.value = 0.006;
           lfo.connect(depth);
@@ -121,12 +144,13 @@
           build = delay;
           this.flDelay = delay;
           this.flDepth = depth;
+          this.flLfo = lfo;
           break;
         }
         case 'PHASER': {
           const lfo = make(ctx.createOscillator());
           lfo.type = 'triangle';
-          lfo.frequency.value = 0.35;
+          lfo.frequency.value = this.lfoHz(LFO_BEATS.PHASER);
           const depth = make(ctx.createGain());
           depth.gain.value = 900;
           lfo.connect(depth);
@@ -145,6 +169,7 @@
           }
           build = node;
           this.phFilters = filters;
+          this.phLfo = lfo;
           break;
         }
         case 'CRUSH': {
@@ -184,6 +209,11 @@
       this.update();
     }
 
+    // One sweep of an LFO every N beats.
+    lfoHz(beats) {
+      return this.bpm / 60 / Math.max(0.125, beats || 1);
+    }
+
     makeImpulse(seconds, decay) {
       const ctx = this.ctx;
       const len = Math.max(1, Math.floor(ctx.sampleRate * seconds));
@@ -216,9 +246,19 @@
       const beat = 60 / this.bpm;
       const active = this.type !== 'NONE' && amt > 0.001;
 
-      this.dry.gain.setTargetAtTime(this.type === 'CRUSH' || this.type === 'STUTTER' ? 1 - amt * 0.9 : 1, t, 0.02);
+      const cuts = this.type === 'CRUSH' || this.type === 'STUTTER' || this.type === 'BEATGRID';
+      this.dry.gain.setTargetAtTime(cuts ? 1 - amt * 0.9 : 1, t, 0.02);
       this.wet.gain.setTargetAtTime(active ? amt * 0.9 : 0, t, 0.02);
 
+      if (this.type === 'BEATGRID' && this.bgLfo) {
+        this.bgLfo.frequency.setTargetAtTime(this.lfoHz(0.5), t, 0.05);
+      }
+      if (this.type === 'FLANGER' && this.flLfo) {
+        this.flLfo.frequency.setTargetAtTime(this.lfoHz(LFO_BEATS.FLANGER), t, 0.05);
+      }
+      if (this.type === 'PHASER' && this.phLfo) {
+        this.phLfo.frequency.setTargetAtTime(this.lfoHz(LFO_BEATS.PHASER), t, 0.05);
+      }
       if (this.type === 'DELAY' && this.delay) {
         this.delay.delayTime.setTargetAtTime(Math.max(0.02, beat * this.division), t, 0.05);
         this.delayFb.gain.setTargetAtTime(0.2 + amt * 0.62, t, 0.05);

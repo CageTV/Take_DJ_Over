@@ -8,7 +8,7 @@
   // the same walk VirtualDJ's manual describes. Its fifth page, Stems, has no
   // equivalent here beyond the ACAPELLA / INSTRUMENTAL buttons.
   const PAD_MODES = ['hotcue', 'loop', 'fx', 'sampler'];
-  const PAD_MODE_LABEL = { hotcue: 'HOT CUES', loop: 'LOOPS', fx: 'FX', sampler: 'SAMPLER' };
+  const PAD_MODE_LABEL = { hotcue: 'HOT CUES', loop: 'LOOPS', fx: 'PAD FX', sampler: 'SAMPLER' };
   // Loops GO: three banks of four auto-loop sizes, the same 1/8-to-64-beat span
   // the Go's manual gives the page. Each bank starts where the one before it ends,
   // so stepping the bank moves a pad by one size rather than jumping the range.
@@ -20,7 +20,46 @@
   const LOOP_BANK_DEFAULT = 1;
   const loopLabel = (beats) =>
     beats === 0.125 ? '1/8' : beats === 0.25 ? '1/4' : beats === 0.5 ? '1/2' : String(beats);
-  const PAD_FX = ['DELAY', 'REVERB', 'FLANGER', 'PHASER'];
+  // PadFX GO, as the Go's manual lays it out: pads 1-4 are BeatGrid, Echo 1/2,
+  // Phaser 16 and Flanger 8; SHIFT on the same pads gives Loop Roll 1/2, Echo
+  // Out 1, BrakeStart and ScaleDown. A tap latches an effect and a press held
+  // past a second applies it only while the pad is down — the manual's own rule.
+  const PAD_FX = [
+    {
+      label: 'GRID', short: 'GRID', run: 'fx', type: 'BEATGRID', amount: 0.85, latch: true,
+      title: 'BeatGrid, pattern 1 — the deck chopped on the 8th-note grid',
+    },
+    {
+      label: 'ECHO 1/2', short: 'ECHO 1/2', run: 'fx', type: 'DELAY', amount: 0.62, division: 0.5, latch: true,
+      title: 'Echo, 1/2 beat',
+    },
+    {
+      label: 'PHASER 16', short: 'PHASER', run: 'fx', type: 'PHASER', amount: 0.8, latch: true,
+      title: 'Phaser — one sweep every 16 beats',
+    },
+    {
+      label: 'FLANGER 8', short: 'FLANGER', run: 'fx', type: 'FLANGER', amount: 0.8, latch: true,
+      title: 'Flanger — one sweep every 8 beats',
+    },
+  ];
+  const PAD_FX_SHIFT = [
+    {
+      label: 'ROLL 1/2', short: 'ROLL 1/2', run: 'roll', beats: 0.5, latch: true,
+      title: 'Loop Roll, 1/2 beat — the deck resumes where it would have been',
+    },
+    {
+      label: 'ECHO OUT', short: 'ECHO OUT', run: 'echoout', division: 1, latch: true,
+      title: 'Echo Out, 1 beat — the repeats die away after the pad lets go',
+    },
+    {
+      label: 'BRAKESTART', short: 'BRAKE', run: 'brake', latch: false,
+      title: 'BrakeStart — the platter brakes to a stop, then spins back up',
+    },
+    {
+      label: 'SCALEDOWN', short: 'SCALE', run: 'scale', latch: false,
+      title: 'ScaleDown — the track drags down in pitch and tempo, then climbs back',
+    },
+  ];
   // The Go's FADE FX button arms these: the deck the crossfader is leaving takes
   // the effect, deeper the further the fader has gone from it.
   // depth keeps each one inside the headroom of the track it is washing: a
@@ -310,9 +349,15 @@
       typeSel.innerHTML = DJ.FXUnit.TYPES.map((t) => '<option value="' + t + '">' + t + '</option>').join('');
       typeSel.value = 'NONE';
       typeSel.addEventListener('change', () => {
+        this.padFxReset(deck);
+        clearInterval(deck._fxTail);
+        deck._fxTail = null;
         deck.fx.setType(typeSel.value);
         deck.fxEnabled = typeSel.value !== 'NONE';
+        deck.fxType = typeSel.value;
+        deck.fx.setAmount(deck.fxEnabled ? deck.fxAmount : 0);
         this.syncFxButton(deck);
+        deck._padSig = null;
       });
 
       const divSel = el.querySelector('[data-ref="fxDiv"]');
@@ -370,6 +415,23 @@
             setTimeout(() => btn.classList.remove('hit'), 110);
             return;
           }
+          if (deck.padMode === 'fx') {
+            const shifted = i >= 4;
+            const j = i % 4;
+            const spec = (shifted ? PAD_FX_SHIFT : PAD_FX)[j];
+            if (!spec) return;
+            if (deck.padFx && deck.padFx.key === (shifted ? 's' : 'm') + j) {
+              this.padFxOff(deck, true);
+            } else {
+              this.padFxDown(deck, j, shifted);
+              // A click is a tap, never a hold; a one-shot pad runs its own cycle.
+              if (spec.latch) this.padFxUp(deck, j, shifted);
+              else setTimeout(() => this.padFxUp(deck, j, shifted), 450);
+            }
+            btn.classList.add('hit');
+            setTimeout(() => btn.classList.remove('hit'), 110);
+            return;
+          }
           if (e.shiftKey) deck.clearHotcue(i);
           else {
             deck.triggerHotcue(i);
@@ -408,12 +470,16 @@
       }
       for (let i = 0; i < 4; i++) {
         this.midiTargets[p + 'looppad:' + i] = press(() => deck.loopBeats(LOOP_BANKS[deck.loopBank].sizes[i]));
-        this.midiTargets[p + 'fxpad:' + i] = press(() => this.togglePadFx(deck, PAD_FX[i]));
+        // PadFX needs the release too: a tap latches, a held pad lets go.
+        this.midiTargets[p + 'fxpad:' + i] = (v) =>
+          v > 0.5 ? this.padFxDown(deck, i, false) : this.padFxUp(deck, i, false);
+        this.midiTargets[p + 'fxsh:' + i] = (v) =>
+          v > 0.5 ? this.padFxDown(deck, i, true) : this.padFxUp(deck, i, true);
         this.midiTargets[p + 'samplepad:' + i] = press(() => this.sampler && this.sampler.togglePad(i));
         this.midiTargets[p + 'samplestop:' + i] = press(() => this.sampler && this.sampler.stopPad(i, 0.04));
       }
       this.midiTargets[p + 'loopexit'] = press(() => deck.exitLoop());
-      this.midiTargets[p + 'fxoff'] = press(() => this.setDeckFx(deck, 'NONE'));
+      this.midiTargets[p + 'fxoff'] = press(() => this.clearDeckFx(deck));
       deck.padMode = deck.padMode || 'hotcue';
       deck.midiPadBank = deck.midiPadBank || 0;
       this.syncPadModeChip(deck);
@@ -495,7 +561,8 @@
           this.midi.map[shift] = i < LOOP_BANKS.length ? p + 'loopbank:' + i : p + 'loopexit';
         } else if (mode === 'fx') {
           this.midi.map[pad] = p + 'fxpad:' + i;
-          this.midi.map[shift] = p + 'fxoff';
+          // SHIFT + the same pad is the page's second row.
+          this.midi.map[shift] = p + 'fxsh:' + i;
         } else if (mode === 'sampler') {
           this.midi.map[pad] = p + 'samplepad:' + i;
           this.midi.map[shift] = p + 'samplestop:' + i;
@@ -527,20 +594,160 @@
       U.toast('Deck ' + deck.id + ' loops → ' + b.name + ' · ' + b.sizes.map(loopLabel).join(' '), 'ok');
     }
 
-    togglePadFx(deck, type) {
-      const on = deck.fxEnabled && deck.fxType === type;
-      this.setDeckFx(deck, on ? 'NONE' : type);
-      if (!on) U.toast('Deck ' + deck.id + ' FX → ' + type, 'ok');
+    /* ------------------------------------------------------------- PadFX GO */
+
+    // Which pad is lit: the one being pressed, or the one whose effect is still
+    // latched after a tap.
+    padFxActive(deck, i, shifted) {
+      const st = deck.padFx;
+      if (st && st.key === (shifted ? 's' : 'm') + i) return true;
+      const spec = (shifted ? PAD_FX_SHIFT : PAD_FX)[i];
+      return !!(spec && spec.run === 'fx' && !st && deck.fxEnabled && deck.fxType === spec.type);
     }
 
-    setDeckFx(deck, type) {
-      const sel = deck.view.el.querySelector('[data-ref="fxType"]');
+    padFxDown(deck, i, shifted) {
+      const spec = (shifted ? PAD_FX_SHIFT : PAD_FX)[i];
+      if (!spec || !deck.loaded) return;
+      const key = (shifted ? 's' : 'm') + i;
+      const cur = deck.padFx;
+      if (cur && cur.key === key && cur.latched) {
+        this.padFxOff(deck, true);
+        return;
+      }
+      if (cur) this.padFxOff(deck, false);
+      const st = { key, spec, holding: false, latched: false, timer: 0 };
+      deck.padFx = st;
+      deck._padSig = null;
+      this.padFxEngage(deck, spec);
+      // Past a second the pad is being held, and the effect will let go with it.
+      st.timer = setTimeout(() => {
+        if (deck.padFx === st) st.holding = true;
+      }, 1000);
+      U.report('padfx: deck ' + deck.id + ' ' + spec.label + ' down');
+    }
+
+    padFxUp(deck, i, shifted) {
+      const st = deck.padFx;
+      if (!st || st.key !== ((shifted ? 's' : 'm') + i)) return;
+      clearTimeout(st.timer);
+      // A held pad lets go; a tap leaves a latchable effect running.
+      if (st.holding || !st.spec.latch) this.padFxOff(deck, true);
+      else {
+        st.latched = true;
+        deck._padSig = null;
+      }
+    }
+
+    padFxEngage(deck, spec) {
+      if (spec.run === 'fx') {
+        this.setDeckFx(deck, spec.type, { amount: spec.amount, division: spec.division });
+        U.toast('Deck ' + deck.id + ' FX → ' + spec.label, 'ok');
+        return;
+      }
+      if (spec.run === 'echoout') {
+        this.setDeckFx(deck, 'DELAY', { amount: 0.8, division: spec.division });
+        U.toast('Deck ' + deck.id + ' FX → ' + spec.label, 'ok');
+        return;
+      }
+      if (spec.run === 'roll') {
+        deck.startLoopRoll(spec.beats);
+        return;
+      }
+      if (spec.run === 'brake') {
+        deck.rampFxRate(0.0625, 0.9);
+        return;
+      }
+      if (spec.run === 'scale') deck.rampFxRate(0.62, 0.5);
+    }
+
+    padFxOff(deck, released) {
+      const st = deck.padFx;
+      if (!st) return;
+      clearTimeout(st.timer);
+      deck.padFx = null;
+      deck._padSig = null;
+      const spec = st.spec;
+      if (spec.run === 'roll') {
+        deck.endLoopRoll();
+        return;
+      }
+      if (spec.run === 'brake') {
+        deck.rampFxRate(1, 0.4);
+        return;
+      }
+      if (spec.run === 'scale') {
+        deck.rampFxRate(1, 0.28);
+        return;
+      }
+      // An echo keeps feeding back as the pad lets go, then dries up.
+      if (spec.run === 'echoout') {
+        this.fxTail(deck, 1.3);
+        return;
+      }
+      if (spec.run === 'fx' && released && spec.type === 'DELAY') {
+        this.fxTail(deck, 0.5);
+        return;
+      }
+      this.setDeckFx(deck, 'NONE');
+    }
+
+    // VirtualDJ's Echo Out: the repeats thin away because the depth is also the
+    // feedback, so fading it to nothing leaves the deck dry.
+    fxTail(deck, seconds) {
+      clearInterval(deck._fxTail);
+      const from = deck.fxAmount;
+      const t0 = performance.now();
+      deck._fxTail = setInterval(() => {
+        const k = Math.min(1, (performance.now() - t0) / (seconds * 1000));
+        deck.fx.setAmount(from * (1 - k));
+        if (k >= 1) {
+          clearInterval(deck._fxTail);
+          deck._fxTail = null;
+          this.setDeckFx(deck, 'NONE');
+        }
+      }, 40);
+    }
+
+    // Changing the FX anywhere but the pads has to take the pads' state with it,
+    // or a rolling loop or a brake would be left with nothing to release it.
+    padFxReset(deck) {
+      const st = deck.padFx;
+      if (!st) return;
+      clearTimeout(st.timer);
+      deck.padFx = null;
+      deck._padSig = null;
+      if (st.spec.run === 'roll') deck.endLoopRoll();
+      if (st.spec.run === 'brake' || st.spec.run === 'scale') deck.rampFxRate(1, 0.2);
+    }
+
+    clearDeckFx(deck) {
+      this.padFxReset(deck);
+      clearInterval(deck._fxTail);
+      deck._fxTail = null;
+      this.setDeckFx(deck, 'NONE');
+    }
+
+    setDeckFx(deck, type, opts) {
+      opts = opts || {};
+      const el = deck.view.el;
+      const sel = el.querySelector('[data-ref="fxType"]');
       if (sel) sel.value = type;
       deck.fx.setType(type);
+      if (opts.division != null) {
+        deck.fx.setDivision(opts.division);
+        const divSel = el.querySelector('[data-ref="fxDiv"]');
+        if (divSel) {
+          const opt = Array.prototype.find.call(divSel.options, (o) => Math.abs(parseFloat(o.value) - opts.division) < 0.001);
+          if (opt) divSel.value = opt.value;
+        }
+      }
+      if (opts.amount != null && deck.ui && deck.ui.fx) deck.ui.fx.set(opts.amount);
       deck.fxType = type;
       deck.fxEnabled = type !== 'NONE';
+      if (opts.amount != null) deck.fxAmount = opts.amount;
       deck.fx.setAmount(deck.fxEnabled ? deck.fxAmount : 0);
       this.syncFxButton(deck);
+      deck._padSig = null;
     }
 
     /* -------------------------------------------------------------- filter/low */
@@ -1274,9 +1481,12 @@
           }
           break;
         case 'fxon':
-          deck.fxEnabled = !deck.fxEnabled;
-          deck.fx.setAmount(deck.fxEnabled ? deck.fxAmount : 0);
-          this.syncFxButton(deck);
+          if (deck.fxEnabled) this.clearDeckFx(deck);
+          else {
+            deck.fxEnabled = true;
+            deck.fx.setAmount(deck.fxAmount);
+            this.syncFxButton(deck);
+          }
           break;
         case 'load':
           this.pickFile(deck);
@@ -1567,6 +1777,8 @@
         const sig = (deck.padMode || 'hotcue') + ':' +
           (deck.loopBank == null ? LOOP_BANK_DEFAULT : deck.loopBank) + ':' +
           (deck.loop.active ? (deck.loop.beats || 0).toFixed(2) : '-') + ':' +
+          (deck.padFx ? deck.padFx.key : '-') + ':' +
+          (deck.fxEnabled ? deck.fxType : '-') + ':' +
           deck.hotcues.map((h) => (h == null ? '-' : h.toFixed(2))).join('|');
         if (sig !== deck._padSig) {
           deck._padSig = sig;
@@ -1612,6 +1824,17 @@
             btn.querySelector('.pad-t').textContent = 'EXIT';
             btn.title = 'Leave the loop';
           }
+          return;
+        }
+        if (mode === 'fx') {
+          const shifted = i >= 4;
+          const spec = (shifted ? PAD_FX_SHIFT : PAD_FX)[i % 4];
+          idx.textContent = shifted ? 'SH' : String(i + 1);
+          btn.querySelector('.pad-t').textContent = spec.short;
+          btn.classList.toggle('set', this.padFxActive(deck, i % 4, shifted));
+          btn.title =
+            (shifted ? 'SHIFT + pad ' : 'Pad ') + (i % 4 + 1) + ' — ' + spec.title +
+            (spec.latch ? ' · tap to latch, hold over a second to apply only while held' : ' · hold to apply, let go to release');
           return;
         }
         idx.textContent = i + 1;
@@ -1660,6 +1883,9 @@
       v.el.querySelector('[data-ref="key"]').textContent = deck.track.keyName || '—';
       deck.ui.waveOverview.cacheKey = '';
       deck.ui.waveZoom.cacheKey = '';
+      deck.padFx = null;
+      clearInterval(deck._fxTail);
+      deck._fxTail = null;
       deck._padSig = null;
       this.renderPads(deck);
       if (this.library) this.library.render();
@@ -1930,7 +2156,9 @@
           '<li><b>MIDI</b>: a Numark Mixtrack Go maps itself as soon as it is plugged in. For any other controller, open the MIDI panel, switch on LEARN, then click a knob, fader, pad or transport button and move that control on your device.</li>' +
           '<li><b>Pad pages</b>: the four pads on the controller follow a page you pick with its <b>MODE</b> button — ' +
           'HOT CUES (shift clears the cue), LOOPS GO — the manual\'s three banks, SMALL 1/8–1, NORMAL 1–8 and LARGE 8–64 beats, ' +
-          'SHIFT + pad 1/2/3 picking the bank, SHIFT + pad 4 leaving the loop — FX DELAY/REVERB/FLANGER/PHASER (shift kills the FX) ' +
+          'SHIFT + pad 1/2/3 picking the bank, SHIFT + pad 4 leaving the loop — PAD FX GO: BEATGRID, ECHO 1/2, PHASER 16 and FLANGER 8, ' +
+          'with LOOP ROLL 1/2, ECHO OUT 1, BRAKESTART and SCALEDOWN under SHIFT; tapping a pad latches an effect and holding it past ' +
+          'a second applies it only while the pad is down, as the Go\'s manual says ' +
           'and SAMPLER (shift stops that pad). Double-tap MODE on hot cues to reach hot cues 5–8. The <b>PADS</b> button on each deck shows and changes the page.</li>' +
           '<li><b>Remix pads</b> take any audio file or a track dragged from the library. A click fires a pad, a second click stops it, ' +
           '<b>LOOP</b> keeps it running, <b>LAYER</b> lets pads stack (off = one pad at a time) and <b>STOP</b> clears them all.</li>' +
@@ -1944,7 +2172,7 @@
           'A controller Windows reports as a single output cannot be split by the browser - a second output (USB headset, PC headphone jack) is what gives true cueing. ' +
           'Library state is per-session: browsers cannot re-read local files after a reload, though cue points and BPM are remembered per file. ' +
           'Tempo changes are turntable-style by default; keylock is a granular shifter and can add slight artefacts at large tempo jumps.</p>' +
-          '<p>Effects: DELAY, REVERB, FLANGER, PHASER, CRUSH, STUTTER. Drag a knob vertically, shift-drag for fine control, double-click to reset.</p>'
+          '<p>Effects: DELAY, BEATGRID, REVERB, FLANGER, PHASER, CRUSH, STUTTER. Drag a knob vertically, shift-drag for fine control, double-click to reset.</p>'
       );
     }
 
