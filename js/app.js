@@ -5,10 +5,11 @@
   const U = DJ.util;
 
   // The four hardware pads walk through these pages with the Go's MODE button,
-  // the same walk VirtualDJ's manual describes. Its fifth page, Stems, has no
-  // equivalent here beyond the ACAPELLA / INSTRUMENTAL buttons.
-  const PAD_MODES = ['hotcue', 'loop', 'fx', 'sampler'];
-  const PAD_MODE_LABEL = { hotcue: 'HOT CUES', loop: 'LOOPS', fx: 'PAD FX', sampler: 'SAMPLER' };
+  // the same five pages the Go's manual lists for it.
+  const PAD_MODES = ['hotcue', 'loop', 'fx', 'sampler', 'stems'];
+  const PAD_MODE_LABEL = {
+    hotcue: 'HOT CUES', loop: 'LOOPS', fx: 'PAD FX', sampler: 'SAMPLER', stems: 'STEMS+FX',
+  };
   // Loops GO: three banks of four auto-loop sizes, the same 1/8-to-64-beat span
   // the Go's manual gives the page. Each bank starts where the one before it ends,
   // so stepping the bank moves a pad by one size rather than jumping the range.
@@ -58,6 +59,36 @@
     {
       label: 'SCALEDOWN', short: 'SCALE', run: 'scale', latch: false,
       title: 'ScaleDown — the track drags down in pitch and tempo, then climbs back',
+    },
+  ];
+  // Stems+FX, as VirtualDJ's manual lays the page out: the top row pulls vocals,
+  // melody, bass and drums, the second row puts an effect on one stem only -
+  // Vocal Echo, Vocal Reverb, Instrument BeatGrid and Instrument Echo. A
+  // separation model cannot run over a loaded track in a page, so the stems are
+  // four bands of the deck; each pad still pulls its own part of the track and
+  // each effect still reaches only that part.
+  const STEM_PADS = [
+    { short: 'VOCALS', stem: 'vocals', title: 'the vocal presence band, 1.2 to 5 kHz' },
+    { short: 'MELODY', stem: 'melody', title: 'the instrument body, 180 Hz to 1.2 kHz' },
+    { short: 'BASS', stem: 'bass', title: 'everything below 180 Hz' },
+    { short: 'DRUMS', stem: 'drums', title: 'the hats and cymbal top, above 5 kHz' },
+  ];
+  const STEM_FX = [
+    {
+      short: 'VOX ECHO', stem: 'vocals', type: 'DELAY', amount: 0.62, division: 0.5, latch: true,
+      title: 'Vocal Echo, 1/2 beat, on the vocal band only',
+    },
+    {
+      short: 'VOX VERB', stem: 'vocals', type: 'REVERB', amount: 0.55, latch: true,
+      title: 'Vocal Reverb, on the vocal band only',
+    },
+    {
+      short: 'INST GRID', stem: 'melody', type: 'BEATGRID', amount: 0.85, latch: true,
+      title: 'Instrument BeatGrid pattern 1, on the instrument band only',
+    },
+    {
+      short: 'INST ECHO', stem: 'melody', type: 'DELAY', amount: 0.6, division: 0.5, latch: true,
+      title: 'Instrument Echo, 1/2 beat, on the instrument band only',
     },
   ];
   // The Go's FADE FX button arms these: the deck the crossfader is leaving takes
@@ -432,6 +463,13 @@
             setTimeout(() => btn.classList.remove('hit'), 110);
             return;
           }
+          if (deck.padMode === 'stems') {
+            if (i < 4) this.stemPad(deck, i);
+            else this.stemFxTap(deck, i - 4);
+            btn.classList.add('hit');
+            setTimeout(() => btn.classList.remove('hit'), 110);
+            return;
+          }
           if (e.shiftKey) deck.clearHotcue(i);
           else {
             deck.triggerHotcue(i);
@@ -477,6 +515,10 @@
           v > 0.5 ? this.padFxDown(deck, i, true) : this.padFxUp(deck, i, true);
         this.midiTargets[p + 'samplepad:' + i] = press(() => this.sampler && this.sampler.togglePad(i));
         this.midiTargets[p + 'samplestop:' + i] = press(() => this.sampler && this.sampler.stopPad(i, 0.04));
+        this.midiTargets[p + 'stempad:' + i] = press(() => this.stemPad(deck, i));
+        // Stems+FX needs the release too: a tap latches the effect, a held pad lets go.
+        this.midiTargets[p + 'stemfx:' + i] = (v) =>
+          v > 0.5 ? this.stemFxDown(deck, i) : this.stemFxUp(deck, i);
       }
       this.midiTargets[p + 'loopexit'] = press(() => deck.exitLoop());
       this.midiTargets[p + 'fxoff'] = press(() => this.clearDeckFx(deck));
@@ -566,6 +608,10 @@
         } else if (mode === 'sampler') {
           this.midi.map[pad] = p + 'samplepad:' + i;
           this.midi.map[shift] = p + 'samplestop:' + i;
+        } else if (mode === 'stems') {
+          this.midi.map[pad] = p + 'stempad:' + i;
+          // SHIFT + the same pad is the page's FX row.
+          this.midi.map[shift] = p + 'stemfx:' + i;
         } else {
           this.midi.map[pad] = p + 'hotcue:' + (bank * 4 + i);
           this.midi.map[shift] = p + 'hotcueclear:' + (bank * 4 + i);
@@ -725,6 +771,116 @@
       clearInterval(deck._fxTail);
       deck._fxTail = null;
       this.setDeckFx(deck, 'NONE');
+    }
+
+    /* ------------------------------------------------------------ Stems+FX */
+
+    stemMuted(deck, i) {
+      const spec = STEM_PADS[i];
+      return !!(spec && deck.stemMutes && deck.stemMutes[spec.stem]);
+    }
+
+    // VirtualDJ's Stems page removes a stem with one press. The Go has no spare
+    // shift on this page (SHIFT is the FX row), so a pad is the pull itself and
+    // the deck's ACAPELLA / INSTRUMENTAL buttons stay the isolate path.
+    stemPad(deck, i) {
+      const spec = STEM_PADS[i];
+      if (!spec || !deck.loaded) return;
+      const wasMuted = this.stemMuted(deck, i);
+      deck.toggleStemMute(spec.stem);
+      deck._padSig = null;
+      U.toast('Deck ' + deck.id + ': ' + spec.short + (wasMuted ? ' back in' : ' pulled out'), 'ok');
+      U.report('stems: deck ' + deck.id + ' ' + spec.stem + (wasMuted ? ' on' : ' off'));
+    }
+
+    stemFxActive(deck, i) {
+      const spec = STEM_FX[i];
+      if (!spec) return false;
+      const st = deck.stemFxPad;
+      if (st && st.key === i) return true;
+      const fx = deck.stemFxOf(spec.stem);
+      return !!(fx && !st && fx.type === spec.type && fx.amount > 0.001);
+    }
+
+    stemFxDown(deck, i) {
+      const spec = STEM_FX[i];
+      if (!spec || !deck.loaded) return;
+      const cur = deck.stemFxPad;
+      if (cur && cur.key === i && cur.latched) {
+        this.stemFxOff(deck, true);
+        return;
+      }
+      if (cur) this.stemFxOff(deck, false);
+      const st = { key: i, spec, holding: false, latched: false, timer: 0 };
+      deck.stemFxPad = st;
+      deck._padSig = null;
+      this.stemFxEngage(deck, spec);
+      // The same rule as PadFX GO: held past a second, the effect lets go with
+      // the pad instead of latching.
+      st.timer = setTimeout(() => {
+        if (deck.stemFxPad === st) st.holding = true;
+      }, 1000);
+      U.report('stemfx: deck ' + deck.id + ' ' + spec.short + ' down');
+    }
+
+    stemFxUp(deck, i) {
+      const st = deck.stemFxPad;
+      if (!st || st.key !== i) return;
+      clearTimeout(st.timer);
+      if (st.holding) this.stemFxOff(deck, true);
+      else {
+        st.latched = true;
+        deck._padSig = null;
+      }
+    }
+
+    // A click on screen is a tap, never a hold: there is no release to wait for.
+    stemFxTap(deck, i) {
+      const st = deck.stemFxPad;
+      if (st && st.key === i && st.latched) {
+        this.stemFxOff(deck, true);
+        return;
+      }
+      this.stemFxDown(deck, i);
+      if (deck.stemFxPad && deck.stemFxPad.key === i) this.stemFxUp(deck, i);
+    }
+
+    stemFxEngage(deck, spec) {
+      deck.setStemFx(spec.stem, spec.type, { amount: spec.amount, division: spec.division });
+      U.toast('Deck ' + deck.id + ' - ' + spec.short, 'ok');
+    }
+
+    stemFxOff(deck, released) {
+      const st = deck.stemFxPad;
+      if (!st) return;
+      clearTimeout(st.timer);
+      deck.stemFxPad = null;
+      deck._padSig = null;
+      const spec = st.spec;
+      // A delay keeps feeding back as the pad lets go, then dries up.
+      if (released && spec.type === 'DELAY') {
+        this.stemFxTail(deck, spec.stem, 0.6);
+        return;
+      }
+      deck.setStemFx(spec.stem, 'NONE');
+    }
+
+    stemFxTail(deck, stem, seconds) {
+      const key = '_stemTail_' + stem;
+      clearInterval(deck[key]);
+      const unit = deck.stemFxOf(stem);
+      const from = unit ? unit.amount : 0;
+      const t0 = performance.now();
+      deck[key] = setInterval(() => {
+        const k = Math.min(1, (performance.now() - t0) / (seconds * 1000));
+        const fx = deck.stemFxOf(stem);
+        if (fx) fx.setAmount(from * (1 - k));
+        if (k >= 1) {
+          clearInterval(deck[key]);
+          deck[key] = null;
+          deck.setStemFx(stem, 'NONE');
+        }
+      }, 40);
     }
 
     setDeckFx(deck, type, opts) {
@@ -1778,6 +1934,8 @@
           (deck.loopBank == null ? LOOP_BANK_DEFAULT : deck.loopBank) + ':' +
           (deck.loop.active ? (deck.loop.beats || 0).toFixed(2) : '-') + ':' +
           (deck.padFx ? deck.padFx.key : '-') + ':' +
+          (deck.stemFxPad ? deck.stemFxPad.key : '-') + ':' +
+          STEM_PADS.map((s) => (deck.stemMutes && deck.stemMutes[s.stem] ? '1' : '0')).join('') + ':' +
           (deck.fxEnabled ? deck.fxType : '-') + ':' +
           deck.hotcues.map((h) => (h == null ? '-' : h.toFixed(2))).join('|');
         if (sig !== deck._padSig) {
@@ -1837,6 +1995,24 @@
             (spec.latch ? ' · tap to latch, hold over a second to apply only while held' : ' · hold to apply, let go to release');
           return;
         }
+        if (mode === 'stems') {
+          if (i < 4) {
+            const spec = STEM_PADS[i];
+            idx.textContent = String(i + 1);
+            btn.querySelector('.pad-t').textContent = spec.short;
+            btn.classList.toggle('set', this.stemMuted(deck, i));
+            btn.title = 'Pad ' + (i + 1) + ' - pull ' + spec.title + '; tap again to bring it back';
+          } else {
+            const spec = STEM_FX[i - 4];
+            idx.textContent = 'SH';
+            btn.querySelector('.pad-t').textContent = spec.short;
+            btn.classList.toggle('set', this.stemFxActive(deck, i - 4));
+            btn.title =
+              'SHIFT + pad ' + (i - 3) + ' - ' + spec.title +
+              '; tap to latch, hold over a second to apply only while held';
+          }
+          return;
+        }
         idx.textContent = i + 1;
         const t = deck.hotcues[i];
         const set = t != null;
@@ -1884,6 +2060,11 @@
       deck.ui.waveOverview.cacheKey = '';
       deck.ui.waveZoom.cacheKey = '';
       deck.padFx = null;
+      deck.stemFxPad = null;
+      STEM_PADS.forEach((s) => {
+        clearInterval(deck['_stemTail_' + s.stem]);
+        deck['_stemTail_' + s.stem] = null;
+      });
       clearInterval(deck._fxTail);
       deck._fxTail = null;
       deck._padSig = null;
@@ -2159,7 +2340,11 @@
           'SHIFT + pad 1/2/3 picking the bank, SHIFT + pad 4 leaving the loop — PAD FX GO: BEATGRID, ECHO 1/2, PHASER 16 and FLANGER 8, ' +
           'with LOOP ROLL 1/2, ECHO OUT 1, BRAKESTART and SCALEDOWN under SHIFT; tapping a pad latches an effect and holding it past ' +
           'a second applies it only while the pad is down, as the Go\'s manual says ' +
-          'and SAMPLER (shift stops that pad). Double-tap MODE on hot cues to reach hot cues 5–8. The <b>PADS</b> button on each deck shows and changes the page.</li>' +
+          'and SAMPLER (shift stops that pad) - and STEMS+FX: pads 1-4 pull vocals, melody, bass and drums, ' +
+          'SHIFT + the same pads put Vocal Echo, Vocal Reverb, Instrument BeatGrid and Instrument Echo on one stem only; ' +
+          'tapping a pad latches the effect and holding it past a second applies it only while held. ' +
+          'The four stems are bands of the deck rather than a separation model, since a page cannot split a track it has loaded. ' +
+          'Double-tap MODE on hot cues to reach hot cues 5–8. The <b>PADS</b> button on each deck shows and changes the page.</li>' +
           '<li><b>Remix pads</b> take any audio file or a track dragged from the library. A click fires a pad, a second click stops it, ' +
           '<b>LOOP</b> keeps it running, <b>LAYER</b> lets pads stack (off = one pad at a time) and <b>STOP</b> clears them all.</li>' +
           '<li><b>FOLDER</b> scans a whole music folder, subfolders included, and adds every audio file to the library.</li>' +

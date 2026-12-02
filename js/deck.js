@@ -179,6 +179,51 @@
       this.stemBass = ctx.createGain();
       this.stemBass.gain.value = 0;
 
+      // Stems+FX GO. The manual's page splits the track into vocals, melody,
+      // bass and drums; a separation model cannot run over a loaded track in a
+      // web page, so each stem is a band of the deck instead, on its own level
+      // and with its own effect unit. The bands are 2nd-order Butterworth
+      // pairs, which add back flat, and the bank only leaves its silence once a
+      // stem is pulled or treated - until then the deck plays as it was loaded.
+      this.stemMutes = { vocals: false, melody: false, bass: false, drums: false };
+      this.bankSum = ctx.createGain();
+      this.bankOut = ctx.createGain();
+      this.bankOut.gain.value = 0;
+      this.stemBands = {};
+      const STEM_HZ = { vocals: [1200, 5000], melody: [180, 1200], bass: [0, 180], drums: [5000, 0] };
+      Object.keys(STEM_HZ).forEach((name) => {
+        const filters = [];
+        // Two cascaded Butterworth stages make a 4th-order Linkwitz-Reilly
+        // slope: its low and high sides add back flat through the crossover, so
+        // the four bands with nothing pulled are the track, not a coloured copy
+        // of it. A single 2nd-order pair cancels at each split instead.
+        const stage = (type, hz) => {
+          for (let i = 0; i < 2; i++) {
+            const f = ctx.createBiquadFilter();
+            f.type = type;
+            f.frequency.value = hz;
+            // Web Audio reads Q in dB for a low or high pass: -3.01 dB is a
+            // Butterworth Q of 0.7071, which is what makes the pair flat.
+            f.Q.value = -3.0103;
+            filters.push(f);
+          }
+        };
+        const [hpHz, lpHz] = STEM_HZ[name];
+        if (hpHz) stage('highpass', hpHz);
+        if (lpHz) stage('lowpass', lpHz);
+        for (let i = 1; i < filters.length; i++) filters[i - 1].connect(filters[i]);
+        const fx = new DJ.FXUnit(ctx);
+        const gain = ctx.createGain();
+        gain.gain.value = 1;
+        this.trim.connect(filters[0]);
+        filters[filters.length - 1].connect(fx.input);
+        fx.output.connect(gain);
+        gain.connect(this.bankSum);
+        this.stemBands[name] = { filters, fx, gain };
+      });
+      this.bankSum.connect(this.bankOut);
+      this.bankOut.connect(this.stemSum);
+
       this.trim.connect(this.stemDry);
       this.stemDry.connect(this.stemSum);
       this.trim.connect(this.stemSplit);
@@ -255,6 +300,7 @@
       this._loadState();
       this.fx.setBpm(this.bpm || 120);
       this.fadeFx.setBpm(this.bpm || 120);
+      this.clearStems();
       this.app.onDeckLoaded(this);
     }
 
@@ -508,6 +554,7 @@
       if (this.track) this.track.bpm = bpm;
       this.fx.setBpm(bpm);
       if (this.fadeFx) this.fadeFx.setBpm(bpm);
+      if (this.stemBands) Object.keys(this.stemBands).forEach((k) => this.stemBands[k].fx.setBpm(bpm));
       if (this.loop.active && this.loop.beats) {
         const len = this.loop.beats * this.beatLen;
         this.loop.end = Math.min(this.duration, this.loop.start + len);
@@ -869,17 +916,7 @@
       if (!this.stemSum) return false;
       mode = mode === 'acapella' || mode === 'instrumental' ? mode : 'off';
       this.stemMode = mode;
-      const t = this.engine.ctx.currentTime;
-      const ramp = (param, to) => {
-        param.cancelScheduledValues(t);
-        param.setValueAtTime(param.value, t);
-        param.linearRampToValueAtTime(to, t + 0.04);
-        param.setValueAtTime(to, t + 0.05);
-      };
-      ramp(this.stemDry.gain, mode === 'off' ? 1 : 0);
-      ramp(this.stemAcap.gain, mode === 'acapella' ? 1 : 0);
-      ramp(this.stemInst.gain, mode === 'instrumental' ? 1 : 0);
-      ramp(this.stemBass.gain, mode === 'instrumental' ? 1 : 0);
+      this._routeStemPath();
       this.app.onDeckState(this);
       return true;
     }
@@ -897,6 +934,87 @@
             next === 'instrumental' ? 'INSTRUMENTAL — vocal cancelled, music kept' : 'full track'),
         'ok'
       );
+    }
+
+    /* ------------------------------------------------------------ stems page */
+
+    // The Stems+FX page only takes the deck off the dry path once a stem is
+    // pulled or treated; until then the four-band bank stays silent and the
+    // track plays exactly as it was loaded.
+    stemsEngaged() {
+      if (!this.stemBands) return false;
+      const names = Object.keys(this.stemBands);
+      if (names.some((k) => this.stemMutes[k])) return true;
+      return names.some((k) => {
+        const fx = this.stemBands[k].fx;
+        return fx.type !== 'NONE' && fx.amount > 0.001;
+      });
+    }
+
+    _routeStemPath() {
+      if (!this.stemSum) return;
+      const t = this.engine.ctx.currentTime;
+      const ramp = (param, to) => {
+        param.cancelScheduledValues(t);
+        param.setValueAtTime(param.value, t);
+        param.linearRampToValueAtTime(to, t + 0.04);
+        param.setValueAtTime(to, t + 0.05);
+      };
+      const bank = this.stemsEngaged();
+      ramp(this.bankOut.gain, bank ? 1 : 0);
+      ramp(this.stemDry.gain, !bank && this.stemMode === 'off' ? 1 : 0);
+      ramp(this.stemAcap.gain, !bank && this.stemMode === 'acapella' ? 1 : 0);
+      ramp(this.stemInst.gain, !bank && this.stemMode === 'instrumental' ? 1 : 0);
+      ramp(this.stemBass.gain, !bank && this.stemMode === 'instrumental' ? 1 : 0);
+    }
+
+    setStemMute(name, on) {
+      const band = this.stemBands && this.stemBands[name];
+      if (!band) return false;
+      this.stemMutes[name] = !!on;
+      band.gain.gain.setTargetAtTime(on ? 0 : 1, this.engine.ctx.currentTime, 0.012);
+      this._routeStemPath();
+      this.app.onDeckState(this);
+      return true;
+    }
+
+    toggleStemMute(name) {
+      if (!this.buffer) {
+        U.toast('Load a track on deck ' + this.id + ' first', 'bad');
+        return false;
+      }
+      this.setStemMute(name, !this.stemMutes[name]);
+      return true;
+    }
+
+    stemFxOf(name) {
+      return this.stemBands && this.stemBands[name] ? this.stemBands[name].fx : null;
+    }
+
+    // One band's own effect unit: the page's second row has to reach a single
+    // stem, which is the whole point of Stems+FX.
+    setStemFx(name, type, opts) {
+      const band = this.stemBands && this.stemBands[name];
+      if (!band) return false;
+      opts = opts || {};
+      if (opts.division != null) band.fx.setDivision(opts.division);
+      band.fx.setBpm(this.bpm || 120);
+      band.fx.setType(type);
+      band.fx.setAmount(type === 'NONE' ? 0 : opts.amount != null ? opts.amount : 0.6);
+      this._routeStemPath();
+      this.app.onDeckState(this);
+      return true;
+    }
+
+    clearStems() {
+      if (!this.stemBands) return;
+      Object.keys(this.stemBands).forEach((k) => {
+        this.stemBands[k].fx.setType('NONE');
+        this.stemBands[k].gain.gain.cancelScheduledValues(0);
+        this.stemBands[k].gain.gain.value = 1;
+        this.stemMutes[k] = false;
+      });
+      this._routeStemPath();
     }
 
     /* ------------------------------------------------------------- scratch */
@@ -998,6 +1116,9 @@
       }
       if (this.bpm) this.fx.setBpm(this.bpm);
       if (this.bpm && this.fadeFx) this.fadeFx.setBpm(this.bpm);
+      if (this.bpm && this.stemBands) {
+        Object.keys(this.stemBands).forEach((k) => this.stemBands[k].fx.setBpm(this.bpm));
+      }
     }
   }
 
