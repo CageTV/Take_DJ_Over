@@ -151,6 +151,7 @@
       this.video.mount(document.getElementById('pane-video'));
       this.buildPanes();
       this.midi = new DJ.MIDI(this);
+      this.wireMidiLedFeedback();
       this.midi.ensureAccess();
 
       this.buildFileInput();
@@ -176,6 +177,38 @@
       this.startFrameLoop();
       // Held back until the intro has cleared, or nobody reads it.
       setTimeout(() => U.toast('Console ready — press DEMO in the library to load two test tracks', 'ok'), 3200);
+    }
+
+    // The controls that make a console playable, in the order a DJ meets them.
+    // Everything else — loop pads, FX pads, stems, sampler — only appears in the
+    // long list, because a shortlist is what LEARN is for.
+    midiEssentials() {
+      const perDeck = ['play', 'cue', 'sync', 'pfl', 'channel', 'filter', 'pitch', 'jog'];
+      const out = [];
+      perDeck.forEach((a) => {
+        out.push('deck:A:' + a, 'deck:B:' + a);
+      });
+      out.push('app:crossfader', 'app:master', 'app:cuelevel', 'app:browse', 'app:load:A', 'app:load:B');
+      for (let i = 0; i < 4; i++) out.push('deck:A:hotcue:' + i, 'deck:B:hotcue:' + i);
+      const all = this.midiTargets || {};
+      return out.filter((a) => typeof all[a] === 'function');
+    }
+
+    // An imported controller declares its own lights, so every action fires the
+    // LED that belongs to it — not only a hotcue, which is what used to be wired.
+    // Actions with no light in the map are left alone.
+    wireMidiLedFeedback() {
+      if (this._ledWired) return;
+      this._ledWired = true;
+      Object.keys(this.midiTargets).forEach((action) => {
+        const fn = this.midiTargets[action];
+        if (typeof fn !== 'function') return;
+        this.midiTargets[action] = (v, ...rest) => {
+          const result = fn(v, ...rest);
+          if (this.midi.hasLed(action) && !(typeof v === 'number' && v < 0.5)) this.midi.feedbackFor(action);
+          return result;
+        };
+      });
     }
 
     /* -------------------------------------------------------- deck build */
@@ -2602,6 +2635,17 @@
         )
         .join('');
       const log = midi.log.length ? midi.log.slice(0, 30).join('\n') : 'no messages yet';
+      const unbound = midi.unboundActions();
+      const essentials = this.midiEssentials().filter((a) => unbound.indexOf(a) >= 0);
+      const others = unbound.length - essentials.length;
+      const listed = this.midiShowAll ? unbound : essentials;
+      const unboundRows = listed
+        .map(
+          (a) =>
+            '<div class="map-row"><b>' + a + '</b><span></span>' +
+            '<button class="chip tiny" data-learn="' + a + '">LEARN</button></div>'
+        )
+        .join('');
 
       this.openModal(
         'MIDI controllers',
@@ -2631,6 +2675,23 @@
           (midi.learnTarget ? 'Waiting for a control → ' + midi.learnTarget.action : 'No control armed.') +
           '</p>' +
           '<div class="midi-map">' + (mapRows || '<p>No bindings yet.</p>') + '</div>' +
+          '<h3>Not bound (' + listed.length + (this.midiShowAll ? ' of ' + unbound.length : '') + ')</h3>' +
+          '<p>' +
+          (this.midiShowAll
+            ? 'Every action this console can perform. Arm one, then move the control you want on your device: only that action is bound.'
+            : 'The controls that make a console playable, and this map has no button for them. Arm one, then move the control ' +
+              'you want on your device: only that action is bound, the rest of the map stays as it is.') +
+          '</p>' +
+          '<div class="midi-map">' +
+          (unboundRows || '<p>Every action in this list has a control on this map.</p>') +
+          '</div>' +
+          '<div class="midi-actions">' +
+          (this.midiShowAll
+            ? '<button class="chip" id="midi-showless">SHOW THE ESSENTIALS</button>'
+            : others
+              ? '<button class="chip" id="midi-showall">SHOW ALL ' + unbound.length + ' ACTIONS</button>'
+              : '') +
+          '</div>' +
           '<p>Every press is written to <b>tdj-log.txt</b> while TRACE is on, with the channel, ' +
           'note/CC and the binding it found — so a control that does nothing can be identified from the log. ' +
           '<b>ACAPELLA</b> keeps the centre channel (where the vocal normally sits) and <b>INSTRUMENTAL</b> cancels it, ' +
@@ -2695,13 +2756,28 @@
           }
           U.toast(
             r.mapped
-              ? r.mapped + ' controls from ' + (r.name || file.name) + ' — saved and live'
+              ? r.mapped + ' controls · ' + (r.ledCount || 0) + ' LEDs · ' +
+                this.midi.unboundActions().length + ' actions still unbound'
               : (r.name || file.name) + ': no direct controls to import',
             r.mapped ? 'ok' : 'bad'
           );
           this.openMidi();
         });
         input.click();
+      });
+      on('midi-showall', () => {
+        this.midiShowAll = true;
+        this.openMidi();
+      });
+      on('midi-showless', () => {
+        this.midiShowAll = false;
+        this.openMidi();
+      });
+      U.$$('[data-learn]', document.getElementById('modal-body')).forEach((btn) => {
+        btn.addEventListener('click', () => {
+          midi.learn(null, btn.getAttribute('data-learn'));
+          this.closeModal();
+        });
       });
       U.$$('[data-unbind]', document.getElementById('modal-body')).forEach((btn) => {
         btn.addEventListener('click', () => {

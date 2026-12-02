@@ -38,6 +38,20 @@
     headVolume: 'cuelevel',
   };
 
+  // LED names, which Mixxx keeps separate from the control names: an output is
+  // what the controller's light listens to, and its note is often not the one
+  // the button sends.
+  const OUTPUT_KEYS = {
+    play: 'play',
+    play_indicator: 'play',
+    cue_default: 'cue',
+    cue_indicator: 'cue',
+    sync_enabled: 'sync',
+    sync_indicator: 'sync',
+    pfl: 'pfl',
+    pfl_indicator: 'pfl',
+  };
+
   // Namespaced files prefix every tag; older mappings use plain ones. Both are
   // read with the same lookup.
   function tags(el, name) {
@@ -96,6 +110,18 @@
     return { reason: group ? 'not a deck control' : 'no group' };
   }
 
+  // group + output name -> the action whose light it is, or null when this
+  // console has nothing to light.
+  function outputActionFor(group, key) {
+    if (!key || key.indexOf('.') >= 0) return null;
+    const deck = deckOf(group);
+    if (!deck) return null;
+    const hot = /^hotcue_([1-8])_enabled$/.exec(key);
+    if (hot) return 'deck:' + deck + ':hotcue:' + (Number(hot[1]) - 1);
+    const k = OUTPUT_KEYS[key];
+    return k ? 'deck:' + deck + ':' + k : null;
+  }
+
   DJ.MixxMap = {
     parse(text) {
       const out = {
@@ -108,6 +134,7 @@
         skipped: {},
         unknown: [],
         bindings: {},
+        leds: {},
       };
       let doc;
       try {
@@ -184,6 +211,33 @@
         out.bindings[bkey] = resolved.action;
         out.mapped++;
       });
+
+      // LEDs. A light is worth having even when its button could not be bound,
+      // but only where this console actually has an action to light, so an
+      // unmapped output is silently not carried over rather than invented.
+      Array.prototype.slice.call(tags(doc, 'output')).forEach((o) => {
+        if (has(o, 'script-binding')) {
+          skip('script LED');
+          return;
+        }
+        const action = outputActionFor(childText(o, 'group'), childText(o, 'key'));
+        if (!action || out.leds[action]) return;
+        const status = parseNum(childText(o, 'status'));
+        const num = parseNum(childText(o, 'midino') || childText(o, 'midi'));
+        if (status == null || num == null) return;
+        const type = status & 0xf0;
+        if (type !== 0x90 && type !== 0xb0) return;
+        const on = parseNum(childText(o, 'on'));
+        const off = parseNum(childText(o, 'off'));
+        out.leds[action] = {
+          type: type === 0xb0 ? 'cc' : 'note',
+          ch: (status & 0x0f) + 1,
+          num: num,
+          on: on == null ? 0x7f : on,
+          off: off == null ? 0 : off,
+        };
+      });
+      out.ledCount = Object.keys(out.leds).length;
       return out;
     },
   };

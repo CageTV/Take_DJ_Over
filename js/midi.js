@@ -126,6 +126,7 @@
       this.map = U.store.get('midiMap', {}) || {};
       this.preset = U.store.get('midiPreset', '') || '';
       this.importedLabel = U.store.get('midiImported', '') || '';
+      this.leds = U.store.get('midiLeds', {}) || {};
       this.importNote = '';
       this.feedback = !!U.store.get('midiFeedback', false);
       this.learnTarget = null;
@@ -267,12 +268,17 @@
         .filter((k) => r.skipped[k])
         .map((k) => r.skipped[k] + ' ' + k)
         .join(', ');
-      r.summary = r.mapped + ' of ' + r.controls + ' controls' + (skipped ? ' · ignored: ' + skipped : '');
+      r.summary =
+        r.mapped + ' of ' + r.controls + ' controls' +
+        (r.ledCount ? ' · ' + r.ledCount + ' LED' + (r.ledCount === 1 ? '' : 's') : '') +
+        (skipped ? ' · ignored: ' + skipped : '');
       if (!r.mapped) {
         this.importNote = (r.name || 'That mapping') + ': nothing could be bound — ' + (skipped || 'no controls found');
         return r;
       }
       this.map = Object.assign({}, r.bindings);
+      this.leds = r.leds || {};
+      U.store.set('midiLeds', this.leds);
       this.preset = 'imported';
       this.importedLabel = r.name || 'Imported mapping';
       this.dirty = true;
@@ -411,6 +417,14 @@
       U.store.set('midiDirty', true);
     }
 
+    // Every action this console can perform that the current map has no control
+    // for: the short list worth learning, rather than all of them.
+    unboundActions() {
+      const bound = new Set(Object.keys(this.map).map((k) => this.map[k]));
+      const all = this.app && this.app.midiTargets ? Object.keys(this.app.midiTargets) : [];
+      return all.filter((a) => !bound.has(a)).sort();
+    }
+
     unbind(key) {
       delete this.map[key];
       U.store.set('midiMap', this.map);
@@ -424,7 +438,9 @@
       this.preset = name;
       this.dirty = false;
       this.hiRes = {};
+      this.leds = {};
       U.store.set('midiMap', this.map);
+      U.store.set('midiLeds', this.leds);
       U.store.set('midiPreset', name);
       U.store.set('midiDirty', false);
       return true;
@@ -439,7 +455,9 @@
       this.preset = '';
       this.hiRes = {};
       this.dirty = false;
+      this.leds = {};
       U.store.set('midiMap', this.map);
+      U.store.set('midiLeds', this.leds);
       U.store.set('midiPreset', '');
       U.store.set('midiDirty', false);
     }
@@ -468,6 +486,23 @@
 
     /* ------------------------------------------------------- LED feedback */
 
+    // The light for an action, as the mapping describes it: its own status byte,
+    // note or CC number, and the values that mean on and off.
+    hasLed(action) {
+      return !!this.leds[action];
+    }
+
+    sendLed(def, on) {
+      if (!this.outputs.length || !def) return;
+      const ch = U.clamp((def.ch || 1) - 1, 0, 15);
+      const msg = [(def.type === 'cc' ? 0xb0 : 0x90) + ch, def.num, on ? def.on : def.off];
+      this.outputs.forEach((out) => {
+        try {
+          out.send(msg);
+        } catch (err) {}
+      });
+    }
+
     sendNote(note, velocity, channel) {
       if (!this.feedback || !this.outputs.length) return;
       const ch = U.clamp((channel || 1) - 1, 0, 15);
@@ -481,6 +516,12 @@
 
     feedbackFor(action) {
       if (!this.feedback || !this.outputs.length) return;
+      const led = this.leds[action];
+      if (led) {
+        this.sendLed(led, true);
+        setTimeout(() => this.sendLed(led, false), 90);
+        return;
+      }
       Object.keys(this.map).forEach((key) => {
         if (this.map[key] !== action) return;
         const m = /^(?:ch(\d+):)?note:(\d+)$/.exec(key);
