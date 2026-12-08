@@ -7,6 +7,7 @@ import { extname, join, normalize, resolve } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { createReadStream, createWriteStream, existsSync, rmSync } from 'node:fs';
 import { randomUUID, createHash } from 'node:crypto';
+import { createVideoStudio } from './vstudio.mjs';
 
 const root = resolve(import.meta.dirname);
 const host = '127.0.0.1';
@@ -196,6 +197,10 @@ const server = createServer(async (req, res) => {
     if (url.pathname.startsWith('/stems')) {
       lastContact = Date.now();
       await handleStems(req, res, url);
+      return;
+    }
+    if (url.pathname.startsWith('/vs/')) {
+      await vstudio.handle(req, res, url);
       return;
     }
     if (url.pathname === '/convert') {
@@ -467,8 +472,8 @@ process.on('exit', wipeMedia);
 // Formats the browser cannot decode (WMA, APE, WV, AMR, AC3, DTS, MP2) are
 // converted here with the bundled ffmpeg, then decoded by the page as WAV.
 // ---------------------------------------------------------------------------
-const MAX_UPLOAD = 1024 * 1024 * 1024;   // 1 GB, streamed straight to disk
-const MAX_WAV = 400 * 1024 * 1024;       // a decoded deck buffer lives in memory
+const MAX_UPLOAD = 16 * 1024 * 1024 * 1024; // 16 GB, streamed straight to disk (full-length films)
+const MAX_WAV = 1400 * 1024 * 1024;       // a decoded deck buffer lives in memory
 const CONVERT_TIMEOUT_MS = 180000;
 const VIDEO_TIMEOUT_MS = 900000;
 
@@ -506,6 +511,11 @@ async function mediaDirPath() {
   if (!mediaDir) mediaDir = await mkdtemp(join(tmpdir(), 'tdj-media-'));
   return mediaDir;
 }
+
+const vstudio = createVideoStudio({
+  root, ffmpegPath, mediaFiles, log,
+  touch: () => { lastContact = Date.now(); },
+});
 
 function wipeMedia() {
   if (!mediaDir) return;
@@ -743,9 +753,17 @@ async function handleConvert(req, res, url) {
     const dst = join(dir, 'out.wav');
     const body = await saveBody(req, src, MAX_UPLOAD);
 
+    // A film often carries several languages and the first is not always English: prefer English.
+    let pick = [];
+    try {
+      const pa = await vstudio.probe(src);
+      const want = Number(url.searchParams.get('track'));
+      if (pa.audio.length > 1) pick = ['-map', '0:a:' + (Number.isInteger(want) && want >= 0 && want < pa.audio.length && url.searchParams.has('track') ? want : pa.preferred)];
+    } catch (err) {}
     const args = [
       '-hide_banner', '-loglevel', 'error', '-y',
       '-i', src,
+      ...pick,
       '-vn', '-map_metadata', '-1',
       '-ac', '2', '-ar', '44100', '-c:a', 'pcm_s16le', '-f', 'wav',
       dst,
@@ -765,7 +783,7 @@ async function handleConvert(req, res, url) {
 
     const wav = await readFile(dst);
     if (wav.length > MAX_WAV) {
-      res.writeHead(413, { 'content-type': 'text/plain' }).end('that track is too long for a deck - about 20 minutes is the limit');
+      res.writeHead(413, { 'content-type': 'text/plain' }).end('that track is too long for a deck - about 2 hours is the limit');
       log('convert: wav too big (' + wav.length + ' bytes) for ' + safe);
       return;
     }

@@ -38,23 +38,49 @@
 
   // The one playability answer in the app: can the browser open this as video,
   // and how long is it? Takes a File or a URL (a clip the app converted).
+  // Can this browser really play the picture? Metadata alone is not proof: a container
+  // can open while its codec (HEVC without a hardware decoder, for instance) cannot be
+  // decoded, so the clip is played muted for a moment and must put real frames on screen.
   U.probeVideo = (src) => {
     const own = typeof src !== 'string';
     const url = own ? URL.createObjectURL(src) : src;
     return new Promise((resolve) => {
       const v = document.createElement('video');
       let done = false;
+      let timer = 0;
+      let poll = 0;
       const finish = (ok, seconds) => {
         if (done) return;
         done = true;
+        clearTimeout(timer);
+        clearInterval(poll);
+        try { v.pause(); } catch (e) { /* ignore */ }
         v.removeAttribute('src');
+        try { v.load(); } catch (e) { /* ignore */ }
         if (own) URL.revokeObjectURL(url);
         resolve({ ok, seconds: seconds || 0 });
       };
-      v.preload = 'metadata';
-      v.onloadedmetadata = () => finish(true, isFinite(v.duration) ? v.duration : 0);
+      v.preload = 'auto';
+      v.muted = true;
+      v.playsInline = true;
       v.onerror = () => finish(false, 0);
-      setTimeout(() => finish(false, 0), 8000);
+      v.onloadedmetadata = () => {
+        const seconds = isFinite(v.duration) ? v.duration : 0;
+        if (!v.videoWidth) { finish(true, seconds); return; } // no picture to decode
+        let tries = 0;
+        const frames = () => {
+          const q = v.getVideoPlaybackQuality ? v.getVideoPlaybackQuality() : null;
+          return q ? q.totalVideoFrames - q.corruptedVideoFrames : v.webkitDecodedFrameCount || 0;
+        };
+        const start = v.play();
+        if (start && start.catch) start.catch(() => finish(true, seconds)); // autoplay refused: cannot tell, assume yes
+        poll = setInterval(() => {
+          tries++;
+          if (frames() > 0 || v.currentTime > 0.05) finish(true, seconds);
+          else if (tries > 40) finish(false, 0); // 4 s with no decoded frame
+        }, 100);
+      };
+      timer = setTimeout(() => finish(false, 0), 12000);
       v.src = url;
     });
   };

@@ -134,6 +134,18 @@ The **REMIX PADS** tab has eight pads.
 - The **projector window** reopens on the screen and at the size you left it.
 - The mixed video output can be recorded to a file.
 
+## Video Studio
+
+Open it with the **VIDEO STUDIO** button in the top bar. It cuts clips out of full-length films, then you mix the clips on the decks.
+
+1. **Find a video** in the file list on the left (any drive or folder; mkv, mp4, avi, mov, wmv, ts, vob and more). Nothing is uploaded, so a 4 GB movie opens straight away. The first time a file is opened a preview copy is built (about a minute for a long episode, with a progress bar); it is reused afterwards.
+2. **Pick the audio** language in the AUDIO box. English is chosen automatically when the file has it.
+3. **Mark the part:** play or drag the bar, press **I** (SET IN) and **O** (SET OUT), then **Enter** (+ ADD TO CUT LIST). Use , and . to step one frame, Space to play and pause, Shift+arrows to jump 10 s.
+4. **Export:** EXACT CUT (the default) starts on the exact frame you marked; FAST CUT is instant but can start a few seconds early. You can also change the size (original, 1080p, 720p, 480p), add a fade, or mute the audio.
+5. Every clip is saved in **Video Projects/<project name>/Clips** next to the app, and (if ticked) added to the DJ library so you can load it on a deck or a video pad. The project name defaults to the film's name; change it any time. OPEN CLIPS FOLDER shows the files.
+
+A film loaded straight onto a deck also uses the English audio by default, but cutting clips first is lighter on memory.
+
 ---
 
 ## MIDI controllers

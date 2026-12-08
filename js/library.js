@@ -794,7 +794,13 @@
       const ctx = this.app.engine.ctx;
       U.toast('Reading ' + this.displayTitle(track) + '…');
       if (track.video && !track.videoUrl) track.videoUrl = (await this.videoSource(file, false)).url;
-      const buffer = await U.decodeAny(ctx, file, await file.arrayBuffer());
+      let buffer;
+      if (track.video && file.size > 64 * 1024 * 1024) {
+        // A film-sized file never goes through arrayBuffer(): ffmpeg pulls the audio out.
+        buffer = await ctx.decodeAudioData(await U.convertToWav(file));
+      } else {
+        buffer = await U.decodeAny(ctx, file, await file.arrayBuffer());
+      }
       track.buffer = buffer;
       track.bytes = buffer.length * buffer.numberOfChannels * 4;
       if (!track.duration) track.duration = buffer.duration;

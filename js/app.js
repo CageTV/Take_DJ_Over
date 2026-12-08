@@ -187,6 +187,10 @@
       this.studioUI.mount(document.getElementById('studio'));
       const studioBtn = document.getElementById('btn-studio');
       if (studioBtn) studioBtn.addEventListener('click', () => this.studioUI.open());
+      this.vstudioUI = new DJ.VideoStudioUI(this);
+      this.vstudioUI.mount(document.getElementById('vstudio'));
+      const vsBtn = document.getElementById('btn-vstudio');
+      if (vsBtn) vsBtn.addEventListener('click', () => this.vstudioUI.open());
       this.buildPanes();
       this.stems = new DJ.StemService(this);
       this.midi = new DJ.MIDI(this);

@@ -43,6 +43,7 @@ $required = @(
   "$root/js/studio.js"
   "$root/js/studioaudio.js"
   "$root/js/studioui.js"
+  "$root/js/videostudio.js"
   "$root/js/deck.js"
   "$root/js/engine.js"
   "$root/js/midi.js"
