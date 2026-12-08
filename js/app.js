@@ -180,6 +180,13 @@
       this.sampler.mount(document.getElementById('pane-pads'));
       this.video = new DJ.VideoEngine(this);
       this.video.mount(document.getElementById('pane-video'));
+      this.synth = new DJ.SynthPanel(this);
+      this.synth.mount(document.getElementById('pane-synth'));
+      this.studio = new DJ.Studio(this);
+      this.studioUI = new DJ.StudioUI(this, this.studio);
+      this.studioUI.mount(document.getElementById('studio'));
+      const studioBtn = document.getElementById('btn-studio');
+      if (studioBtn) studioBtn.addEventListener('click', () => this.studioUI.open());
       this.buildPanes();
       this.stems = new DJ.StemService(this);
       this.midi = new DJ.MIDI(this);
@@ -2279,12 +2286,19 @@
 
     /* ------------------------------------------------------- deck callbacks */
 
+    // Where unclaimed MIDI notes go: the studio's selected track while it is open,
+    // otherwise the SYNTH tab.
+    midiTarget() {
+      return this.studioUI && this.studioUI.isOpen ? this.studioUI : this.synth;
+    }
+
     buildPanes() {
       const section = document.getElementById('sampler');
       const tabs = U.$$('.ptab', section);
       const panes = {
         pads: document.getElementById('pane-pads'),
         video: document.getElementById('pane-video'),
+        synth: document.getElementById('pane-synth'),
       };
       const show = (name) => {
         tabs.forEach((b) => b.classList.toggle('on', b.dataset.pane === name));
@@ -2292,6 +2306,7 @@
           if (panes[k]) panes[k].hidden = k !== name;
         });
         if (name === 'video' && this.video) this.video.paint();
+        if (this.synth) this.synth.setVisible(name === 'synth');
       };
       tabs.forEach((b) => b.addEventListener('click', () => show(b.dataset.pane)));
       this.showPane = show;

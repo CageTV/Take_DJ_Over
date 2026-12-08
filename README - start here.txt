@@ -59,6 +59,41 @@ Audio (wav, mp3, flac, ogg, m4a, aac, wma, aiff, ape, wv, ac3, dts, mka...)
 Same rule: anything Chrome cannot read is converted on import. Tracks longer
 than about 20 minutes are refused - a whole album side is fine, a film is not.
 
+The SYNTH tab (bottom right, beside VIDEO) is a built-in subtractive synth:
+two oscillators and noise, a resonant filter, two ADSR envelopes, an LFO, glide, 12 patches
+to start from, and your own saved patches. It plays through the master fader and REC.
+  - Play it with the on-screen keys, the computer keyboard (A-L white keys, W-P black
+    keys, Z / X shift the octave) or a MIDI keyboard. While the SYNTH tab is open the
+    keyboard letters play notes instead of DJ shortcuts; the KEYS button turns that off.
+  - WIDE gives the synth most of the bottom of the screen (the library shrinks to make room).
+  - Mod wheel and pitch bend work on a MIDI keyboard, or with the BEND and MOD sliders.
+  - LOOP MAKER (top rows of the SYNTH tab): press REC LOOP, play, press STOP. The loop is
+    rendered as audio; PLAY loops it, and the numbers 1-8 under TO PAD put it on a remix pad
+    (switch LOOP on in REMIX PADS so it repeats). WAV saves it as a file; SAVE keeps it
+    under a name and the saved-loops list brings it back.
+      CLICK     metronome in your headphones while recording (BPM box; a deck with a known BPM wins)
+      COUNT-IN  one bar of count-in before recording starts
+      QUANT     snaps what you play to 1/16 steps
+      SNAP      rounds the loop up to whole beats (whole bars with CLICK) so it lands in time
+      LAYER     the next recording plays along with the loop and is added on top of it
+      UNDO      removes the last layer
+      RE-SOUND  plays the last layer's notes again with the sound now on the panel
+
+The STUDIO button (top bar) opens a full-screen music studio for making a whole song:
+  - Tracks and clips on a timeline: double-click a lane to make a clip, drag to move it,
+    drag its right edge to resize, right-click to delete. Drag on the ruler to set the loop.
+  - Piano roll for synth tracks, step grid for the drum machine: click to add a note,
+    drag to move, drag the right edge to resize, right-click to delete.
+  - Every synth track has the full synth panel; the drum machine has 16 synthesized pads
+    (keys Z X C V / A S D F / Q W E R / T Y U I when a drum track is selected).
+  - Mixer with volume, pan, reverb and delay sends, mute and solo for every track.
+  - Space = play / stop, Home = rewind, REC records what you play (keyboard or MIDI).
+  - NEW, DEMO, SAVE, OPEN keep songs in this browser; EXPORT WAV renders the song to a
+    file; FILE down / up saves or loads a song as a file you can send to someone.
+  - The studio plays through the DJ master fader and REC, so you can record it too.
+  - BOUNCE (above the timeline): turn the selected clip, or the loop range of all tracks,
+    into an audio loop on a remix pad (1-8) or a WAV file.
+
 If nothing happens:
   Double-click  "Take DJ Over with console.cmd"  instead. Same program, messages visible.
   A file called tdj-log.txt in this folder records what it tried to do.

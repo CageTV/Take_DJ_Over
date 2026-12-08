@@ -340,6 +340,11 @@
       } else if (type === 0xb0) {
         base = 'cc:' + d1;
         value = d2 / 127;
+      } else if (type === 0xe0) {
+        // Pitch bend is not a DJ control; only the synth listens for it.
+        const tgt = this.app.midiTarget && this.app.midiTarget();
+        if (tgt) tgt.midiMessage(type, d1, d2);
+        return;
       } else {
         return;
       }
@@ -368,7 +373,13 @@
       }
 
       const action = bound;
-      if (!action) return;
+      if (!action) {
+        // Nothing in the DJ map claims this note or controller: while the SYNTH tab
+        // is open it is the synth's (a MIDI keyboard, mod wheel, sustain pedal).
+        const tgt = this.app.midiTarget && this.app.midiTarget();
+        if (tgt) tgt.midiMessage(type, d1, d2);
+        return;
+      }
       const fire = this.app.midiTargets[action];
       if (!fire) return;
 

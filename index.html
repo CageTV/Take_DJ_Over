@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#04070b">
-<title>Take DJ Over · v1.0.32</title>
+<title>Take DJ Over · v1.0.36</title>
 <script>
 // Every page error is written to tdj-log.txt, so a failure can be read back
 // without opening a developer console on the machine running the app.
@@ -53,6 +53,7 @@
       <button class="chip" id="btn-cans" title="Where PFL is heard — the controller headphone jack (card channels 3-4), in stereo">CANS</button>
       <button class="chip" id="btn-diag" title="What this PC reports: channels, outputs, MIDI, every route it is using">DIAG</button>
       <button class="chip" id="btn-midi" title="Web MIDI controller support">MIDI<span id="midi-led" class="midi-led"></span></button>
+      <button class="chip studio-chip" id="btn-studio" title="Open the studio: sequencer, drum machine, synths and mixer to make a song">STUDIO</button>
       <button class="chip" id="btn-help" title="Keyboard shortcuts">KEYS</button>
       <button class="chip" id="btn-ui" title="Fit the console to this screen — FIT, or a fixed 100/90/80/75%">UI</button>
 
@@ -117,15 +118,18 @@
       <div class="pane-tabs">
         <button class="ptab on" data-pane="pads">REMIX PADS</button>
         <button class="ptab" data-pane="video">VIDEO</button>
+        <button class="ptab" data-pane="synth">SYNTH</button>
       </div>
       <div class="pane" id="pane-pads"></div>
       <div class="pane" id="pane-video" hidden></div>
+      <div class="pane" id="pane-synth" hidden></div>
     </section>
   </footer>
 
 </div>
 
 <div id="drop-overlay" class="drop-overlay"><div><b>DROP AUDIO FILES</b><span>wav · mp3 · flac · ogg · m4a · wma · aiff — wma is converted automatically</span></div></div>
+<div id="studio" class="studio" hidden></div>
 <div id="toast" class="toast"></div>
 
 <div id="modal" class="modal">
@@ -150,6 +154,12 @@
 <script src="js/sampler.js"></script>
 <script src="js/stems.js"></script>
 <script src="js/video.js"></script>
+<script src="js/synth.js"></script>
+<script src="js/synthloop.js"></script>
+<script src="js/synthui.js"></script>
+<script src="js/drums.js"></script>
+<script src="js/studio.js"></script>
+<script src="js/studioui.js"></script>
 <script src="js/mixxmap.js"></script>
 <script src="js/midi.js"></script>
 <script src="js/ui.js"></script>
