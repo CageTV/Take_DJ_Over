@@ -10,6 +10,10 @@ Download **`Take DJ Over-portable.zip`** from the [latest release](../../release
 
 The zip carries its own Node runtime and its own ffmpeg, so nothing has to be installed on the machine. Windows only.
 
+## Guide
+
+The full **[usage guide](USAGE.md)** explains every part: the decks and mixer, the library, remix pads, video, MIDI, the SYNTH tab and loop maker, and the STUDIO (tracks, sound files, mixer, export).
+
 ## What it does
 
 **Decks**
@@ -42,3 +46,9 @@ The zip carries its own Node runtime and its own ffmpeg, so nothing has to be in
 
 - Windows + Chrome/Edge. Web MIDI and the file-folder picker need that browser on `127.0.0.1`.
 - Nothing leaves the machine: there is no cloud, no telemetry and no network access beyond `127.0.0.1`.
+
+## License
+
+Free to use, provided as is. Take DJ Over's own code is released under the [MIT License](LICENSE).
+The release zip also carries other people's programs (Node.js, ffmpeg, ONNX Runtime) and a stem-separation model that keep their own
+licenses: see [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
