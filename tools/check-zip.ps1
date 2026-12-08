@@ -41,6 +41,7 @@ $required = @(
   "$root/js/synthui.js"
   "$root/js/drums.js"
   "$root/js/studio.js"
+  "$root/js/studioaudio.js"
   "$root/js/studioui.js"
   "$root/js/deck.js"
   "$root/js/engine.js"

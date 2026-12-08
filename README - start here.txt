@@ -91,6 +91,20 @@ The STUDIO button (top bar) opens a full-screen music studio for making a whole 
   - NEW, DEMO, SAVE, OPEN keep songs in this browser; EXPORT WAV renders the song to a
     file; FILE down / up saves or loads a song as a file you can send to someone.
   - The studio plays through the DJ master fader and REC, so you can record it too.
+  - SOUND FILES (rain, wind, thunder, effects, any audio): drop files onto the studio, or press
+    IMPORT SOUND FILES. Each one becomes a clip on an audio track (drop it on a lane to place it
+    there). Drag a clip to move it, drag its edge to resize it. Select it to edit:
+      GAIN, FADE IN / OUT   level and fades for that clip
+      START, USE            which part of the sound file the clip plays
+      LOOP + LOOP CROSSFADE repeat the used part to fill the clip; the crossfade blends the end
+                            into the start so the loop has no seam (try 0.5-3 seconds)
+      NORMALIZE, FIT CLIP, PREVIEW, DUPLICATE
+    Each audio track has LOW CUT and HIGH CUT filters, a fader, pan and reverb/delay sends.
+    The sound files are kept in this browser, so a saved song finds them again after a reload
+    (FILE down / up songs do not carry the sounds; import them again on another computer).
+  - EXPORT WAV... asks for: whole song or the loop range, mono or stereo, 44.1 or 48 kHz,
+    16 or 24 bit, normalize level, ring-out, and SEAMLESS LOOP (folds the ring-out onto the
+    start, so a loop-range export repeats with no gap).
   - BOUNCE (above the timeline): turn the selected clip, or the loop range of all tracks,
     into an audio loop on a remix pad (1-8) or a WAV file.
 

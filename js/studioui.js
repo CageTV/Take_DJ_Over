@@ -63,10 +63,11 @@
         '<button class="chip" data-act="demo" title="Load the example song">DEMO</button>' +
         '<button class="chip" data-act="save" title="Keep this song in the app under its name">SAVE</button>' +
         '<select data-ref="open" title="Open a saved song"></select>' +
-        '<button class="chip" data-act="wav" title="Render the whole song to a WAV file">EXPORT WAV</button>' +
+        '<button class="chip" data-act="wav" title="Render the song, or its loop range, to a WAV file (mono or stereo, 16 or 24 bit, normalized)">EXPORT WAV…</button>' +
         '<button class="chip" data-act="json" title="Save the song as a file you can share">FILE ↓</button>' +
         '<button class="chip" data-act="load" title="Open a song file">FILE ↑</button>' +
         '<input data-ref="file" type="file" accept=".json,.tdjsong,application/json" hidden>' +
+        '<input data-ref="afile" type="file" accept="audio/*,.wav,.mp3,.ogg,.flac,.m4a,.aac,.wma,.opus" multiple hidden>' +
         '</div>' +
         '</header>' +
         '<div class="st-main">' +
@@ -79,7 +80,7 @@
         '<button class="chip" data-act="bwav" title="Save the bounce as a WAV file">WAV</button>' +
         '<button class="chip" data-act="rack" title="Show or hide the instrument above">RACK</button>' +
         '<button class="chip" data-act="zo-" title="Zoom out">−</button><button class="chip" data-act="zo+" title="Zoom in">+</button>' +
-        '<span class="hint">double-click a lane to make a clip · drag to move · drag the edge to resize · right-click to delete</span>' +
+        '<span class="hint">double-click a lane to make a clip (or add a sound) · drag to move · drag the edge to resize · right-click to delete · drop sound files here</span>' +
         '</div><div class="arr-scroll" data-ref="arr"></div></div>' +
         '<div class="st-edit" data-ref="edit"></div>' +
         '</section>' +
@@ -96,7 +97,7 @@
         b.addEventListener('click', () => this.bounce(i));
         bp.appendChild(b);
       }
-      this.ref = { bsrc: $('bsrc'), name: $('name'), pos: $('pos'), time: $('time'), bpm: $('bpm'), open: $('open'), file: $('file'), device: $('device'), arr: $('arr'), edit: $('edit'), mix: $('mix') };
+      this.ref = { bsrc: $('bsrc'), name: $('name'), pos: $('pos'), time: $('time'), bpm: $('bpm'), open: $('open'), file: $('file'), afile: $('afile'), device: $('device'), arr: $('arr'), edit: $('edit'), mix: $('mix') };
 
       el.querySelectorAll('[data-act]').forEach((b) => b.addEventListener('click', () => this.act(b.dataset.act)));
       this.ref.name.addEventListener('change', () => { this.studio.song.name = this.ref.name.value.trim() || 'Untitled'; this.studio.emit('song'); });
@@ -107,6 +108,37 @@
         this.ref.open.value = '';
       });
       this.ref.file.addEventListener('change', () => this.importFile());
+      this.ref.afile.addEventListener('change', () => {
+        const files = Array.from(this.ref.afile.files || []);
+        this.ref.afile.value = '';
+        if (files.length) this.studio.importFiles(files, this.pickCtx || {});
+        this.pickCtx = null;
+      });
+      // sound files dropped on the studio become clips (on the lane they land on, or new tracks)
+      const hasFiles = (e) => e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files');
+      el.addEventListener('dragover', (e) => {
+        if (!hasFiles(e)) return;
+        e.preventDefault();
+        e.stopPropagation();
+        try { e.dataTransfer.dropEffect = 'copy'; } catch (err) { /* ignore */ }
+        el.classList.add('dropping');
+      });
+      el.addEventListener('dragleave', (e) => { if (!e.relatedTarget || !el.contains(e.relatedTarget)) el.classList.remove('dropping'); });
+      el.addEventListener('drop', async (e) => {
+        if (!hasFiles(e)) return;
+        e.preventDefault();
+        e.stopPropagation();
+        el.classList.remove('dropping');
+        const lane = e.target.closest && e.target.closest('.arr-lane[data-tid]');
+        const opt = {};
+        if (lane) {
+          const t = this.studio.track(lane.dataset.tid);
+          if (t && t.type === 'audio') { opt.trackId = t.id; opt.start = Math.max(0, (e.clientX - lane.getBoundingClientRect().left) / this.ppb); }
+        }
+        let files = Array.from(e.dataTransfer.files || []);
+        try { if (DJ.Library && DJ.Library.collectDrop) files = await DJ.Library.collectDrop(e.dataTransfer); } catch (err) { /* plain files */ }
+        this.studio.importFiles(files, opt);
+      });
 
       this.studio.on((what, data) => this.onStudio(what, data));
       window.addEventListener('keydown', (e) => this.onKey(e), true);
@@ -129,7 +161,8 @@
         case 'new': if (window.confirm('Start an empty song? The current one stays in your saved songs only if you pressed SAVE.')) s.newSong(); break;
         case 'demo': if (window.confirm('Load the example song? This replaces the song on screen.')) s.loadDemo(); break;
         case 'save': s.saveNamed(); this.fillOpen(); U.toast('Saved song: ' + s.song.name, 'ok'); break;
-        case 'wav': this.exportWav(); break;
+        case 'wav': this.exportDialog(); break;
+        case 'import': this.pickAudio(); break;
         case 'json': this.exportJson(); break;
         case 'load': this.ref.file.click(); break;
         case 'close': this.close(); break;
@@ -178,6 +211,8 @@
       if (what === 'song') this.renderAll();
       else if (what === 'notes') { this.renderArr(); if (!this.editing) this.renderEditor(); }
       else if (what === 'mixer') this.syncMixer();
+      else if (what === 'audioclip') this.renderArr();
+      else if (what === 'audio') this.renderAll();
       else if (what === 'transport') this.paintTransport();
       else if (what === 'loaded') { this.panels = {}; this.selNote = null; this.renderAll(); }
     }
@@ -344,7 +379,7 @@
           '<div class="arr-head" style="--tc:' + t.color + '">' +
           '<span class="tcol"></span>' +
           '<span class="tname" title="Double-click to rename">' + esc(t.name) + '</span>' +
-          '<span class="ttype">' + (t.type === 'drums' ? 'DRUMS' : 'SYNTH') + '</span>' +
+          '<span class="ttype">' + (t.type === 'drums' ? 'DRUMS' : t.type === 'audio' ? 'AUDIO' : 'SYNTH') + '</span>' +
           '<button class="mini' + (t.mute ? ' on m' : '') + '" data-m="mute" title="Mute">M</button>' +
           '<button class="mini' + (t.solo ? ' on s' : '') + '" data-m="solo" title="Solo">S</button>' +
           '<button class="mini x" data-m="del" title="Remove this track">✕</button>' +
@@ -366,12 +401,13 @@
         }));
         row.appendChild(head);
 
-        const lane = U.h('<div class="arr-lane" style="width:' + W + 'px"></div>');
+        const lane = U.h('<div class="arr-lane" data-tid="' + t.id + '" style="width:' + W + 'px"></div>');
         lane.style.backgroundSize = BAR * ppb + 'px 100%, ' + ppb + 'px 100%';
         lane.addEventListener('dblclick', (e) => {
           if (e.target !== lane) return;
           const x = e.clientX - lane.getBoundingClientRect().left;
           const start = Math.floor(x / ppb / BAR) * BAR;
+          if (t.type === 'audio') { this.pickAudio({ trackId: t.id, start }); return; }
           const c = s.addClip(t.id, start, BAR * 2);
           if (!c) U.toast('There is already a clip there');
         });
@@ -381,8 +417,9 @@
         inner.appendChild(row);
       });
 
-      const add = U.h('<div class="arr-add"><button class="chip" data-add="synth">+ SYNTH TRACK</button><button class="chip" data-add="drums">+ DRUM TRACK</button></div>');
-      add.querySelectorAll('button').forEach((b) => b.addEventListener('click', () => s.addTrack(b.dataset.add)));
+      const add = U.h('<div class="arr-add"><button class="chip" data-add="synth">+ SYNTH TRACK</button><button class="chip" data-add="drums">+ DRUM TRACK</button><button class="chip" data-add="audio">+ AUDIO TRACK</button><button class="chip" data-act="import">IMPORT SOUND FILES…</button></div>');
+      add.querySelectorAll('button[data-add]').forEach((b) => b.addEventListener('click', () => s.addTrack(b.dataset.add)));
+      add.querySelector('[data-act="import"]').addEventListener('click', () => this.pickAudio());
       inner.appendChild(add);
 
       const L = song.loop;
@@ -415,9 +452,13 @@
     clipEl(t, c) {
       const s = this.studio;
       const ppb = this.ppb;
+      const au = c.audio;
+      const label = au
+        ? esc(au.name) + ' · ' + (c.len * s.spb).toFixed(1) + ' s' + (au.loop ? ' · loop' : '') + (s.bank[au.id] ? '' : ' · MISSING')
+        : Math.round(c.len / BAR * 10) / 10 + ' bar' + (c.len === BAR ? '' : 's');
       const el = U.h(
-        '<div class="clip' + (c.id === s.selClip ? ' sel' : '') + '" style="--tc:' + t.color + ';left:' + c.start * ppb + 'px;width:' + c.len * ppb + 'px">' +
-        '<canvas></canvas><span class="clabel">' + Math.round(c.len / BAR * 10) / 10 + ' bar' + (c.len === BAR ? '' : 's') + '</span><i class="edge"></i></div>'
+        '<div class="clip' + (au ? ' audio' : '') + (au && !s.bank[au.id] ? ' missing' : '') + (c.id === s.selClip ? ' sel' : '') + '" style="--tc:' + t.color + ';left:' + c.start * ppb + 'px;width:' + c.len * ppb + 'px">' +
+        '<canvas></canvas><span class="clabel">' + label + '</span><i class="edge"></i></div>'
       );
       this.drawClip(el.querySelector('canvas'), t, c);
       el.addEventListener('contextmenu', (e) => { e.preventDefault(); s.removeClip(t.id, c.id); });
@@ -425,7 +466,38 @@
       return el;
     }
 
+    // The waveform of an audio clip: the used stretch of the file, repeated when the clip loops.
+    drawAudioClip(cv, t, c) {
+      const s = this.studio;
+      const a = c.audio;
+      const item = s.bank[a.id];
+      const full = Math.max(2, Math.round(c.len * this.ppb));
+      const w = Math.min(full, 16000);
+      const h = 34;
+      cv.width = w;
+      cv.height = h;
+      cv.style.width = full + 'px';
+      const pk = s.peaks(a.id);
+      if (!item || !pk) return;
+      const g = cv.getContext('2d');
+      g.fillStyle = t.color;
+      g.globalAlpha = 0.85;
+      const secPerPx = (c.len * s.spb) / w;
+      const used = Math.max(0.02, Math.min(a.dur, item.sec - a.off));
+      for (let x = 0; x < w; x++) {
+        const tc = x * secPerPx;
+        let ft;
+        if (a.loop) ft = a.off + (tc % used);
+        else if (tc > used) break;
+        else ft = a.off + tc;
+        const amp = pk[Math.min(pk.length - 1, Math.floor((ft / item.sec) * pk.length))];
+        const hh = Math.max(1, Math.min(1, amp * Math.pow(10, (a.gain || 0) / 20)) * (h - 4));
+        g.fillRect(x, (h - hh) / 2, 1, hh);
+      }
+    }
+
     drawClip(cv, t, c) {
+      if (c.audio) { this.drawAudioClip(cv, t, c); return; }
       const w = Math.max(2, Math.round(c.len * this.ppb));
       const h = 34;
       cv.width = w;
@@ -454,6 +526,7 @@
       s.selTrack = t.id;
       s.selClip = c.id;
       this.selNote = null;
+      const audio = t.type === 'audio';
       const rect = el.getBoundingClientRect();
       const edge = e.clientX > rect.right - 8;
       const x0 = e.clientX;
@@ -464,9 +537,9 @@
         const dx = (ev.clientX - x0) / this.ppb;
         if (Math.abs(ev.clientX - x0) > 3) moved = true;
         if (!moved) return;
-        const snap = ev.shiftKey ? 1 : BAR;
+        const snap = audio ? (ev.shiftKey ? 0.25 : 1) : (ev.shiftKey ? 1 : BAR);
         if (edge) {
-          const len = Math.max(snap === 1 ? 1 : BAR, Math.round((orig.len + dx) / snap) * snap);
+          const len = Math.max(audio ? snap : (snap === 1 ? 1 : BAR), Math.round((orig.len + dx) / snap) * snap);
           if (s.clipFree(t.id, c.id, c.start, len)) { c.len = len; el.style.width = len * this.ppb + 'px'; }
         } else {
           const st = Math.max(0, Math.round((orig.start + dx) / snap) * snap);
@@ -550,9 +623,57 @@
           this.panels[id] = p;
         } else dev.appendChild(p.host);
         p.setVisible(true);
+      } else if (t.type === 'audio') {
+        dev.appendChild(this.audioDevice(t));
       } else {
         dev.appendChild(this.drumDevice(t));
       }
+    }
+
+    pickAudio(ctx) {
+      this.pickCtx = ctx || null;
+      this.ref.afile.click();
+    }
+
+    audioDevice(t) {
+      const s = this.studio;
+      const root = U.h(
+        '<div class="st-audio">' +
+        '<div class="au-col"><h4>AUDIO TRACK · ' + esc(t.name) + '</h4>' +
+        '<p class="au-note">Drop sound files on this lane, or import them. Each file becomes a clip you can trim, fade, loop and mix. Rain, wind, thunder: one track each, then balance them in the mixer.</p>' +
+        '<button class="chip" data-x="imp">IMPORT SOUND FILES…</button></div>' +
+        '<div class="au-col"><h4>TRACK FILTER</h4><div class="syn-row" data-x="knobs"></div>' +
+        '<p class="au-note">Low cut removes rumble, high cut softens hiss. Rain and wind usually want both.</p></div>' +
+        '<div class="au-col files"><h4>SOUNDS LOADED</h4><div class="au-files" data-x="files"></div></div>' +
+        '</div>'
+      );
+      root.querySelector('[data-x="imp"]').addEventListener('click', () => this.pickAudio({ trackId: t.id, start: s.pos }));
+      const kn = root.querySelector('[data-x="knobs"]');
+      const lg = (min, max) => (v) => min * Math.pow(max / min, v);
+      const inv = (min, max) => (hz) => Math.log(clamp(hz, min, max) / min) / Math.log(max / min);
+      const hpMap = lg(20, 2000), hpInv = inv(20, 2000), lpMap = lg(200, 20000), lpInv = inv(200, 20000);
+      const fmt = (hz) => (hz >= 1000 ? (hz / 1000).toFixed(1) + 'k' : Math.round(hz) + '');
+      const mk = (label, val, def, fmtv, fn) => {
+        const cell = U.h('<div class="syn-cell"><span class="syn-cap">' + label + '</span></div>');
+        const k = new DJ.Knob({ min: 0, max: 1, value: val, default: def, size: 38, format: fmtv, onChange: fn });
+        cell.appendChild(k.el);
+        kn.appendChild(cell);
+      };
+      mk('Low cut', hpInv(t.hp), 0, (v) => (v < 0.02 ? 'off' : fmt(hpMap(v)) + ' Hz'), (v) => s.setMixer(t.id, 'hp', v < 0.02 ? 20 : hpMap(v)));
+      mk('High cut', lpInv(t.lp), 1, (v) => (v > 0.98 ? 'off' : fmt(lpMap(v)) + ' Hz'), (v) => s.setMixer(t.id, 'lp', v > 0.98 ? 20000 : lpMap(v)));
+      const list = root.querySelector('[data-x="files"]');
+      const ids = Object.keys(s.bank);
+      if (!ids.length) list.innerHTML = '<span class="au-note">Nothing loaded yet.</span>';
+      ids.forEach((id) => {
+        const it = s.bank[id];
+        const row = U.h('<div class="au-file"><span class="n" title="' + esc(it.name) + '">' + esc(it.name) + '</span><span class="d">' + it.sec.toFixed(1) + ' s</span><button class="chip" title="Put another copy at the playhead on this track">ADD</button></div>');
+        row.querySelector('button').addEventListener('click', () => {
+          const c = s.addAudioClip(t.id, it, s.pos);
+          if (c) s.emit('song');
+        });
+        list.appendChild(row);
+      });
+      return root;
     }
 
     drumDevice(t) {
@@ -608,11 +729,14 @@
       this.rollEl = null;
       this.editHead = null;
       if (!clip) {
+        const au = t && t.type === 'audio';
         ed.innerHTML = '<div class="ed-empty">' + (t && t.clips.length
-          ? 'Click a clip in the arrangement to edit its notes.'
-          : 'No clip yet on "' + esc(t ? t.name : '') + '". Double-click an empty spot on its lane to make one, then draw notes here.') + '</div>';
+          ? (au ? 'Click a sound clip in the arrangement to trim, fade and loop it.' : 'Click a clip in the arrangement to edit its notes.')
+          : au ? 'No sound on "' + esc(t.name) + '" yet. Drop a sound file on its lane, or press IMPORT SOUND FILES.'
+            : 'No clip yet on "' + esc(t ? t.name : '') + '". Double-click an empty spot on its lane to make one, then draw notes here.') + '</div>';
         return;
       }
+      if (t.type === 'audio' && clip.audio) { this.audioEditor(ed, t, clip); return; }
       const drums = t.type === 'drums';
       ed.innerHTML =
         '<div class="ed-bar">' +
@@ -631,6 +755,121 @@
       if (v) v.addEventListener('input', () => { this.vel = Number(v.value); });
       ed.querySelectorAll('button[data-e]').forEach((b) => b.addEventListener('click', () => this.editAct(b.dataset.e, t, clip)));
       this.buildRoll(ed.querySelector('[data-ref="roll"]'), t, clip);
+    }
+
+    audioEditor(ed, t, clip) {
+      const s = this.studio;
+      const a = clip.audio;
+      const item = s.bank[a.id];
+      if (!item) {
+        ed.innerHTML = '<div class="ed-empty">The sound "' + esc(a.name) + '" is not in this browser any more (the song was opened from a file, or storage was cleared). Import it again with IMPORT SOUND FILES, then delete this clip.</div>';
+        return;
+      }
+      ed.innerHTML =
+        '<div class="ed-bar"><span class="cap">SOUND CLIP · ' + esc(a.name) + ' · file ' + item.sec.toFixed(2) + ' s</span><span class="grow"></span>' +
+        '<button class="chip" data-u="aud" title="Hear this clip through its track">▶ PREVIEW</button>' +
+        '<button class="chip" data-u="loop" title="Repeat the used part to fill the whole clip">LOOP</button>' +
+        '<button class="chip" data-u="fit" title="Make the clip as long as the used part of the sound">FIT CLIP</button>' +
+        '<button class="chip" data-u="norm" title="Set the gain so the loudest point sits at -1 dB">NORMALIZE</button>' +
+        '<button class="chip" data-u="dup" title="Copy this clip after itself (Ctrl+D)">DUPLICATE</button></div>' +
+        '<div class="au-ed"><canvas class="au-wave"></canvas><div class="au-ctl"></div></div>';
+      const ctl = ed.querySelector('.au-ctl');
+      const cv = ed.querySelector('.au-wave');
+      const sec = (v) => v.toFixed(2) + ' s';
+      const db = (v) => (v > 0 ? '+' : '') + v.toFixed(1) + ' dB';
+      const wave = () => {
+        const w = cv.clientWidth || 900;
+        const h = 96;
+        cv.width = w;
+        cv.height = h;
+        const g = cv.getContext('2d');
+        const pk = s.peaks(a.id);
+        g.fillStyle = '#0b1118';
+        g.fillRect(0, 0, w, h);
+        if (!pk) return;
+        const x0 = (a.off / item.sec) * w;
+        const x1 = ((a.off + Math.min(a.dur, item.sec - a.off)) / item.sec) * w;
+        g.fillStyle = 'rgba(35, 213, 238, 0.10)';
+        g.fillRect(x0, 0, Math.max(1, x1 - x0), h);
+        for (let x = 0; x < w; x++) {
+          const amp = pk[Math.min(pk.length - 1, Math.floor((x / w) * pk.length))];
+          const hh = Math.max(1, amp * (h - 6));
+          g.fillStyle = x >= x0 && x <= x1 ? t.color : '#3a4658';
+          g.fillRect(x, (h - hh) / 2, 1, hh);
+        }
+        g.fillStyle = '#ffffff';
+        g.fillRect(x0, 0, 1, h);
+        g.fillRect(Math.min(w - 1, x1), 0, 1, h);
+      };
+      const changed = () => { s.emit('audioclip'); wave(); };
+      const sliders = {};
+      const slider = (label, key, min, max, step, fmt) => {
+        const w = U.h('<label class="au-sl"><span>' + label + '</span><input type="range" min="' + min + '" max="' + max + '" step="' + step + '"><b></b></label>');
+        const inp = w.querySelector('input');
+        const out = w.querySelector('b');
+        inp.value = a[key];
+        out.textContent = fmt(a[key]);
+        inp.addEventListener('input', () => { a[key] = Number(inp.value); out.textContent = fmt(a[key]); changed(); });
+        ctl.appendChild(w);
+        sliders[key] = { inp, out, fmt };
+        return w;
+      };
+      slider('GAIN', 'gain', -30, 12, 0.1, db);
+      slider('FADE IN', 'fi', 0, 10, 0.01, sec);
+      slider('FADE OUT', 'fo', 0, 10, 0.01, sec);
+      const xfMax = Math.max(0.05, Math.min(10, a.dur / 2 - 0.02));
+      slider('LOOP CROSSFADE', 'xf', 0, Math.round(xfMax * 100) / 100, 0.01, sec);
+      const num = (label, key, title) => {
+        const w = U.h('<label class="au-sl num" title="' + title + '"><span>' + label + '</span><input type="number" min="0" step="0.01"><b>s</b></label>');
+        const inp = w.querySelector('input');
+        inp.value = a[key].toFixed(2);
+        inp.addEventListener('change', () => {
+          let v = Number(inp.value);
+          if (!Number.isFinite(v)) v = a[key];
+          if (key === 'off') { a.off = clamp(v, 0, item.sec - 0.05); a.dur = clamp(a.dur, 0.05, item.sec - a.off); }
+          else a.dur = clamp(v, 0.05, item.sec - a.off);
+          ctl.querySelector('[data-k="off"]').value = a.off.toFixed(2);
+          ctl.querySelector('[data-k="dur"]').value = a.dur.toFixed(2);
+          changed();
+        });
+        inp.dataset.k = key;
+        ctl.appendChild(w);
+      };
+      num('START', 'off', 'Where in the sound file the clip starts playing');
+      num('USE', 'dur', 'How much of the sound file the clip uses (what a loop repeats)');
+      const paintLoop = () => {
+        ed.querySelector('[data-u="loop"]').classList.toggle('on', !!a.loop);
+        if (sliders.xf) sliders.xf.inp.disabled = !a.loop;
+      };
+      paintLoop();
+      wave();
+      requestAnimationFrame(wave);
+      const prev = ed.querySelector('[data-u="aud"]');
+      ed.querySelectorAll('button[data-u]').forEach((b) => b.addEventListener('click', () => {
+        const u = b.dataset.u;
+        if (u === 'loop') { a.loop = !a.loop; paintLoop(); changed(); }
+        else if (u === 'fit') {
+          const want = s.clipLenFor(Math.min(a.dur, item.sec - a.off));
+          let len = want;
+          while (len > 0.25 && !s.clipFree(t.id, clip.id, clip.start, len)) len -= 0.25;
+          clip.len = Math.max(0.25, len);
+          s.emit('song');
+        } else if (u === 'norm') {
+          a.gain = s.normalizeGain(a);
+          sliders.gain.inp.value = a.gain;
+          sliders.gain.out.textContent = db(a.gain);
+          changed();
+        } else if (u === 'dup') s.duplicateClip(t.id, clip.id);
+        else if (u === 'aud') {
+          if (s.auditioning) { s.stopAudition(); prev.textContent = '▶ PREVIEW'; prev.classList.remove('on'); return; }
+          if (s.auditionClip(t.id, clip.id)) {
+            prev.textContent = '■ STOP';
+            prev.classList.add('on');
+            clearTimeout(this.audTimer);
+            this.audTimer = setTimeout(() => { prev.textContent = '▶ PREVIEW'; prev.classList.remove('on'); s.auditioning = null; }, Math.min(clip.len * s.spb, 120) * 1000 + 100);
+          }
+        }
+      }));
     }
 
     editAct(a, t, clip) {
@@ -911,13 +1150,71 @@
 
     /* --------------------------------------------------------------- files */
 
-    async exportWav() {
+    exportDialog() {
       const s = this.studio;
-      U.toast('Rendering the song to WAV…');
+      const o = Object.assign({ range: 'song', mono: false, sr: 44100, bits: 16, norm: -1, tail: 3, fold: false }, U.store.get('studioExport', {}));
+      const L = s.song.loop;
+      const hasLoop = L && L.end > L.start;
+      const wrap = U.h(
+        '<div class="st-modal"><div class="st-dlg">' +
+        '<h3>EXPORT WAV</h3>' +
+        '<label>RANGE<select data-o="range"><option value="song">whole song</option><option value="loop"' + (hasLoop ? '' : ' disabled') + '>loop range (bars ' + (hasLoop ? L.start / BAR + 1 + '-' + L.end / BAR : '-') + ')</option></select></label>' +
+        '<label>CHANNELS<select data-o="mono"><option value="0">stereo</option><option value="1">mono (smaller; usual for sounds placed in a game world)</option></select></label>' +
+        '<label>SAMPLE RATE<select data-o="sr"><option value="44100">44.1 kHz</option><option value="48000">48 kHz</option></select></label>' +
+        '<label>BIT DEPTH<select data-o="bits"><option value="16">16 bit</option><option value="24">24 bit</option></select></label>' +
+        '<label>NORMALIZE<select data-o="norm"><option value="">off (only stop clipping)</option><option value="-0.1">peak -0.1 dB</option><option value="-1">peak -1 dB</option><option value="-3">peak -3 dB</option><option value="-6">peak -6 dB</option></select></label>' +
+        '<label>RING-OUT<span class="inl"><input data-o="tail" type="number" min="0" max="20" step="0.5"> seconds after the last sound</span></label>' +
+        '<label class="chk"><input data-o="fold" type="checkbox"> <span>SEAMLESS LOOP: fold the ring-out back onto the start, so the file repeats with no gap (use with a loop range)</span></label>' +
+        '<p class="est" data-o="est"></p>' +
+        '<div class="btns"><button class="chip" data-d="cancel">CANCEL</button><button class="chip go" data-d="go">EXPORT</button></div>' +
+        '</div></div>'
+      );
+      const q = (k) => wrap.querySelector('[data-o="' + k + '"]');
+      q('range').value = hasLoop ? o.range : 'song';
+      q('mono').value = o.mono ? '1' : '0';
+      q('sr').value = String(o.sr);
+      q('bits').value = String(o.bits);
+      q('norm').value = o.norm == null ? '' : String(o.norm);
+      q('tail').value = o.tail;
+      q('fold').checked = !!o.fold;
+      const read = () => ({
+        range: q('range').value,
+        mono: q('mono').value === '1',
+        sr: Number(q('sr').value),
+        bits: Number(q('bits').value),
+        norm: q('norm').value === '' ? null : Number(q('norm').value),
+        tail: clamp(Number(q('tail').value) || 0, 0, 20),
+        fold: q('fold').checked,
+      });
+      const est = () => {
+        const v = read();
+        const beats = v.range === 'loop' && hasLoop ? L.end - L.start : s.songEndBeat();
+        const secs = beats * s.spb + (v.fold ? 0 : v.tail);
+        const mb = (secs * v.sr * (v.mono ? 1 : 2) * (v.bits / 8)) / 1048576;
+        q('est').textContent = '≈ ' + secs.toFixed(1) + ' s · ' + mb.toFixed(1) + ' MB';
+      };
+      wrap.querySelectorAll('[data-o]').forEach((el) => el.addEventListener('input', est));
+      est();
+      const close = () => wrap.remove();
+      wrap.addEventListener('pointerdown', (e) => { if (e.target === wrap) close(); });
+      wrap.querySelector('[data-d="cancel"]').addEventListener('click', close);
+      wrap.querySelector('[data-d="go"]').addEventListener('click', () => {
+        const v = read();
+        U.store.set('studioExport', v);
+        close();
+        this.exportWav(v);
+      });
+      this.el.appendChild(wrap);
+    }
+
+    async exportWav(opts) {
+      const s = this.studio;
+      U.toast('Rendering to WAV…');
       try {
-        const r = await s.renderWav();
-        this.download(r.blob, (s.song.name || 'song').replace(/[^\w\- ]+/g, '') + '.wav');
-        U.toast('Exported ' + (r.seconds | 0) + ' s of audio' + (r.scale < 1 ? ' (levelled down to avoid clipping)' : ''), 'ok');
+        const r = await s.renderWav(opts);
+        const base = (s.song.name || 'song').replace(/[^\w\- ]+/g, '') + (opts && opts.range === 'loop' ? ' loop' : '');
+        this.download(r.blob, base + '.wav');
+        U.toast('Exported ' + r.seconds.toFixed(1) + ' s, ' + (r.blob.size / 1048576).toFixed(1) + ' MB' + (opts && opts.norm != null ? ', peak ' + opts.norm + ' dB' : r.scale < 1 ? ' (levelled down to avoid clipping)' : ''), 'ok');
       } catch (err) {
         U.toast('Export failed: ' + (err && err.message));
         U.report('studio export: ' + (err && err.stack));

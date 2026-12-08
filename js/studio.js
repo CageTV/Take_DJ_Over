@@ -24,7 +24,7 @@
   function newTrack(type, index, name) {
     const t = {
       id: uid('t'),
-      name: name || (type === 'drums' ? 'Drums' : 'Synth ' + (index + 1)),
+      name: name || (type === 'drums' ? 'Drums' : type === 'audio' ? 'Audio ' + (index + 1) : 'Synth ' + (index + 1)),
       type,
       color: COLORS[index % COLORS.length],
       vol: 0.8,
@@ -33,10 +33,12 @@
       solo: false,
       sendR: 0.12,
       sendD: 0,
+      hp: 20, // low cut, Hz (20 = off)
+      lp: 20000, // high cut, Hz (20000 = off)
       clips: [],
     };
     if (type === 'drums') t.pads = DJ.DrumKit.PADS.map(() => ({ tune: 0, decay: 1, level: 1 }));
-    else t.patch = Object.assign({}, S.initPatch());
+    else if (type === 'synth') t.patch = Object.assign({}, S.initPatch());
     return t;
   }
 
@@ -128,29 +130,32 @@
     return buf;
   }
 
-  function wavBlob(buf) {
-    const ch = buf.numberOfChannels;
-    const n = buf.length;
-    const data = [];
-    for (let c = 0; c < ch; c++) data.push(buf.getChannelData(c));
-    let peak = 0;
-    for (let c = 0; c < ch; c++) for (let i = 0; i < n; i++) peak = Math.max(peak, Math.abs(data[c][i]));
-    const scale = peak > 0.97 ? 0.97 / peak : 1;
-    const out = new DataView(new ArrayBuffer(44 + n * ch * 2));
-    const str = (o, s) => { for (let i = 0; i < s.length; i++) out.setUint8(o + i, s.charCodeAt(i)); };
-    str(0, 'RIFF'); out.setUint32(4, 36 + n * ch * 2, true); str(8, 'WAVE'); str(12, 'fmt ');
+  // PCM WAV (16 or 24 bit) from planar float channels.
+  function encodePcm(chs, sr, bits) {
+    const ch = chs.length;
+    const n = chs[0].length;
+    const bps = bits / 8;
+    const out = new DataView(new ArrayBuffer(44 + n * ch * bps));
+    const str = (o, t) => { for (let i = 0; i < t.length; i++) out.setUint8(o + i, t.charCodeAt(i)); };
+    str(0, 'RIFF'); out.setUint32(4, 36 + n * ch * bps, true); str(8, 'WAVE'); str(12, 'fmt ');
     out.setUint32(16, 16, true); out.setUint16(20, 1, true); out.setUint16(22, ch, true);
-    out.setUint32(24, buf.sampleRate, true); out.setUint32(28, buf.sampleRate * ch * 2, true);
-    out.setUint16(32, ch * 2, true); out.setUint16(34, 16, true); str(36, 'data'); out.setUint32(40, n * ch * 2, true);
+    out.setUint32(24, sr, true); out.setUint32(28, sr * ch * bps, true);
+    out.setUint16(32, ch * bps, true); out.setUint16(34, bits, true); str(36, 'data'); out.setUint32(40, n * ch * bps, true);
     let o = 44;
     for (let i = 0; i < n; i++) {
       for (let c = 0; c < ch; c++) {
-        const v = clamp(data[c][i] * scale, -1, 1);
-        out.setInt16(o, v < 0 ? v * 0x8000 : v * 0x7fff, true);
-        o += 2;
+        const v = clamp(chs[c][i], -1, 1);
+        if (bits === 24) {
+          const x = Math.round(v < 0 ? v * 0x800000 : v * 0x7fffff);
+          out.setUint8(o, x & 255); out.setUint8(o + 1, (x >> 8) & 255); out.setUint8(o + 2, (x >> 16) & 255);
+          o += 3;
+        } else {
+          out.setInt16(o, Math.round(v < 0 ? v * 0x8000 : v * 0x7fff), true);
+          o += 2;
+        }
       }
     }
-    return { blob: new Blob([out.buffer], { type: 'audio/wav' }), peak, scale };
+    return new Blob([out.buffer], { type: 'audio/wav' });
   }
 
   /* ----------------------------------------------------------------- studio */
@@ -173,6 +178,10 @@
       this.saveTimer = 0;
       this.selTrack = this.song.tracks[0].id;
       this.selClip = null;
+      this.bank = {}; // decoded audio files, by id (see studioaudio.js)
+      this.xfCache = new Map();
+      this.fresh = false;
+      setTimeout(() => { if (this.restoreAudio) this.restoreAudio(); }, 0);
     }
 
     fix(s) {
@@ -184,9 +193,14 @@
       s.loop = Object.assign(base.loop, s.loop || {});
       s.fx = { reverb: Object.assign(base.fx.reverb, (s.fx && s.fx.reverb) || {}), delay: Object.assign(base.fx.delay, (s.fx && s.fx.delay) || {}) };
       s.tracks.forEach((t, i) => {
-        const d = newTrack(t.type === 'drums' ? 'drums' : 'synth', i);
+        t.type = t.type === 'drums' ? 'drums' : t.type === 'audio' ? 'audio' : 'synth';
+        const d = newTrack(t.type, i);
         Object.keys(d).forEach((k) => { if (t[k] == null) t[k] = d[k]; });
-        t.clips.forEach((c) => { c.notes = c.notes || []; c.id = c.id || uid('c'); });
+        t.clips.forEach((c) => {
+          c.notes = c.notes || [];
+          c.id = c.id || uid('c');
+          if (c.audio) c.audio = Object.assign({ off: 0, gain: 0, fi: 0, fo: 0, loop: false, xf: 0 }, c.audio);
+        });
       });
       return s;
     }
@@ -194,7 +208,7 @@
     on(fn) { this.listeners.push(fn); }
     emit(what, data) {
       this.listeners.forEach((fn) => { try { fn(what, data); } catch (e) { U.report('studio listener: ' + (e && e.message)); } });
-      if (what === 'song' || what === 'notes' || what === 'mixer' || what === 'patch') this.queueSave();
+      if (what === 'song' || what === 'notes' || what === 'mixer' || what === 'patch' || what === 'audioclip') this.queueSave();
     }
     queueSave() {
       clearTimeout(this.saveTimer);
@@ -261,6 +275,12 @@
       const ctx = g.ctx;
       const st = {};
       st.in = ctx.createGain();
+      st.hp = ctx.createBiquadFilter();
+      st.hp.type = 'highpass';
+      st.hp.frequency.value = 5;
+      st.lp = ctx.createBiquadFilter();
+      st.lp.type = 'lowpass';
+      st.lp.frequency.value = Math.min(20000, ctx.sampleRate / 2 - 50);
       st.pan = ctx.createStereoPanner();
       st.fader = ctx.createGain();
       st.mute = ctx.createGain();
@@ -268,7 +288,9 @@
       st.an.fftSize = 512;
       st.sendR = ctx.createGain();
       st.sendD = ctx.createGain();
-      st.in.connect(st.pan);
+      st.in.connect(st.hp);
+      st.hp.connect(st.lp);
+      st.lp.connect(st.pan);
       st.pan.connect(st.fader);
       st.fader.connect(st.mute);
       st.mute.connect(g.master);
@@ -280,6 +302,8 @@
       if (t.type === 'drums') {
         st.inst = new K(ctx, st.in);
         st.inst.setPads(t.pads);
+      } else if (t.type === 'audio') {
+        st.inst = new Studio.AudioInst(ctx);
       } else {
         st.inst = new S(ctx, st.in);
         st.inst.setAll(t.patch);
@@ -305,6 +329,8 @@
         if (!st) return;
         st.fader.gain.setTargetAtTime(Math.pow(t.vol, 2) * 1.15, t0, 0.015);
         st.pan.pan.setTargetAtTime(clamp(t.pan, -1, 1), t0, 0.015);
+        st.hp.frequency.setTargetAtTime(t.hp > 20 ? clamp(t.hp, 20, 4000) : 5, t0, 0.02);
+        st.lp.frequency.setTargetAtTime(clamp(t.lp, 200, g.ctx.sampleRate / 2 - 50), t0, 0.02);
         const audible = !t.mute && (!anySolo || t.solo);
         st.mute.gain.setTargetAtTime(audible ? 1 : 0, t0, 0.01);
         st.sendR.gain.setTargetAtTime(t.sendR, t0, 0.02);
@@ -352,9 +378,11 @@
 
     // Place every note whose absolute beat falls in [a, b) on the clock. mapTime
     // turns a beat into seconds on the graph's context.
-    scheduleRange(g, song, a, b, mapTime) {
+    scheduleRange(g, song, a, b, mapTime, fresh, limitEnd) {
       const spb = 60 / song.bpm;
+      if (this.scheduleAudio) this.scheduleAudio(g, song, a, b, mapTime, fresh, limitEnd);
       song.tracks.forEach((t) => {
+        if (t.type === 'audio') return;
         const st = g.strips[t.id];
         if (!st) return;
         t.clips.forEach((c) => {
@@ -381,6 +409,7 @@
       const L = this.song.loop;
       if (L.on && (this.pos >= L.end || this.pos < 0)) this.pos = L.start;
       this.playing = true;
+      this.fresh = true;
       this.cursor = this.pos;
       this.cursorTime = g.ctx.currentTime + 0.08;
       this.lastSpb = this.spb;
@@ -406,7 +435,9 @@
         if (L.on && this.cursor < L.end) end = Math.min(end, L.end);
         const t0 = this.cursorTime;
         const b0 = this.cursor;
-        this.scheduleRange(g, this.song, b0, end, (beat) => t0 + (beat - b0) * spb);
+        const fresh = this.fresh;
+        this.fresh = false;
+        this.scheduleRange(g, this.song, b0, end, (beat) => t0 + (beat - b0) * spb, fresh, L.on && b0 < L.end ? L.end : null);
         if (this.click) {
           for (let k = Math.ceil(b0 - 1e-9); k < end - 1e-9; k++) this.clickAt(g, t0 + (k - b0) * spb, k % BAR === 0);
         }
@@ -414,6 +445,7 @@
         this.cursor = end;
         if (L.on && this.cursor >= L.end - 1e-9) {
           this.cursor = L.start;
+          this.fresh = true;
           this.anchors.push({ time: this.cursorTime, beat: this.cursor, spb });
         }
       }
@@ -541,8 +573,8 @@
 
     /* ------------------------------------------------------------- editing */
 
-    addTrack(type) {
-      const t = newTrack(type, this.song.tracks.length);
+    addTrack(type, name) {
+      const t = newTrack(type, this.song.tracks.length, name);
       if (type === 'drums') t.name = 'Drums ' + (this.song.tracks.filter((x) => x.type === 'drums').length + 1);
       this.song.tracks.push(t);
       this.syncStrips();
@@ -589,6 +621,7 @@
       let start = c.start + c.len;
       while (t.clips.some((o) => start < o.start + o.len && o.start < start + c.len)) start += BAR;
       const copy = { id: uid('c'), start, len: c.len, notes: c.notes.map((n) => Object.assign({}, n)) };
+      if (c.audio) copy.audio = Object.assign({}, c.audio);
       t.clips.push(copy);
       this.selClip = copy.id;
       this.emit('song');
@@ -652,6 +685,7 @@
       if (!g || !t) return;
       this.app.engine.resume();
       const st = g.strips[trackId];
+      if (t.type === 'audio') return;
       if (t.type === 'drums') st.inst.hit(note, vel == null ? 0.8 : vel);
       else {
         st.inst.noteOn(note, vel == null ? 0.8 : vel);
@@ -707,6 +741,7 @@
       }
       this.emit('song');
       this.emit('loaded');
+      if (this.restoreAudio) this.restoreAudio();
     }
 
     saveNamed() {
@@ -729,20 +764,46 @@
       U.store.set('studioSongs', all);
     }
 
-    async renderWav() {
+    // Render the song (or its loop range) to a WAV. opts: { range: 'song'|'loop', mono, sr,
+    // bits: 16|24, norm: peak dBFS or null, tail: seconds of ring-out, fold: wrap the ring-out
+    // onto the start so the file loops without a gap }.
+    async renderWav(opts) {
+      const o = Object.assign({ range: 'song', mono: false, sr: 44100, bits: 16, norm: null, tail: 3.5, fold: false }, opts || {});
       const song = this.song;
-      const end = this.songEndBeat();
       const spb = 60 / song.bpm;
-      const sr = 44100;
-      const secs = end * spb + 3.5;
-      const oc = new OfflineAudioContext(2, Math.ceil(secs * sr), sr);
+      let a = 0;
+      let b = this.songEndBeat();
+      if (o.range === 'loop' && song.loop && song.loop.end > song.loop.start) { a = song.loop.start; b = song.loop.end; }
+      const sr = o.sr;
+      const lead = 0.05;
+      const len = (b - a) * spb;
+      const tail = o.fold ? Math.max(1, o.tail) : Math.max(0, o.tail);
+      const oc = new OfflineAudioContext(2, Math.ceil((len + lead + tail) * sr), sr);
       const g = this.buildGraph(oc, oc.destination, song, false);
-      this.scheduleRange(g, song, 0, end, (beat) => 0.05 + beat * spb);
-      const buf = await oc.startRendering();
-      const r = wavBlob(buf);
-      r.seconds = secs;
-      r.buffer = buf;
-      return r;
+      this.scheduleRange(g, song, a, b, (beat) => lead + (beat - a) * spb, true, null);
+      const raw = await oc.startRendering();
+      const start = Math.round(lead * sr);
+      const n = o.fold ? Math.round(len * sr) : raw.length - start;
+      let chs = [];
+      for (let c = 0; c < 2; c++) {
+        const src = raw.getChannelData(c);
+        const dst = new Float32Array(n);
+        for (let i = 0; i < n; i++) dst[i] = src[start + i] || 0;
+        if (o.fold) for (let i = start + n; i < src.length; i++) dst[(i - start - n) % n] += src[i];
+        chs.push(dst);
+      }
+      if (o.mono) {
+        const m = new Float32Array(n);
+        for (let i = 0; i < n; i++) m[i] = (chs[0][i] + chs[1][i]) * 0.5;
+        chs = [m];
+      }
+      let peak = 0;
+      chs.forEach((d) => { for (let i = 0; i < n; i++) { const v = Math.abs(d[i]); if (v > peak) peak = v; } });
+      let scale = 1;
+      if (o.norm != null) scale = peak > 1e-6 ? Math.pow(10, o.norm / 20) / peak : 1;
+      else if (peak > 0.97) scale = 0.97 / peak;
+      if (scale !== 1) chs.forEach((d) => { for (let i = 0; i < n; i++) d[i] *= scale; });
+      return { blob: encodePcm(chs, sr, o.bits), peak, scale, seconds: n / sr, frames: n, channels: chs, sr };
     }
   }
 
@@ -773,7 +834,7 @@
     const len = (b - a) * spb;
     const oc = new OfflineAudioContext(2, Math.ceil((len + lead + 3) * sr), sr);
     const g = this.buildGraph(oc, oc.destination, song, false);
-    this.scheduleRange(g, song, a, b, (beat) => lead + (beat - a) * spb);
+    this.scheduleRange(g, song, a, b, (beat) => lead + (beat - a) * spb, true, null);
     const raw = await oc.startRendering();
     const buffer = DJ.foldLoop(this.app.engine.ctx, raw, Math.round(lead * sr), len);
     return { buffer, name, seconds: len };
