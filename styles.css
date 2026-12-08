@@ -113,6 +113,20 @@ button { cursor: pointer; }
 .chip.rec.live { background: rgba(244, 85, 63, 0.18); border-color: rgba(244, 85, 63, 0.6); color: #ffb0a5; animation: recpulse 1.1s infinite; }
 @keyframes recpulse { 50% { box-shadow: 0 0 0 3px rgba(244, 85, 63, 0.12); } }
 
+/* TAKEOVER70 YouTube link: logo only, sits left of the audio-state pill and takes
+   over the push-to-the-right that the pill used to do. */
+.social-links { margin-left: auto; display: flex; align-items: center; gap: 6px; }
+.yt-link {
+  display: flex; align-items: center;
+  padding: 3px 4px;
+  border-radius: 6px;
+  opacity: 0.8;
+  transition: opacity 0.12s, transform 0.12s, filter 0.12s;
+}
+.yt-link:hover { opacity: 1; transform: scale(1.08); filter: drop-shadow(0 0 6px rgba(255, 0, 51, 0.55)); }
+.yt-link:focus-visible { outline: 1px solid var(--a); outline-offset: 2px; }
+.social-links + .audio-state { margin-left: 0; }
+
 .audio-state {
   margin-left: auto;
   font-family: var(--mono);
